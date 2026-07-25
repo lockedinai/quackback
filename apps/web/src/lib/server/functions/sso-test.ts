@@ -194,7 +194,11 @@ export const startSsoTestFn = createServerFn({ method: 'POST' })
       scope: provider.scopes ?? DEFAULT_OIDC_SCOPES.join(' '),
       state,
       nonce,
-      prompt: 'login',
+      // No `prompt` — mirrors buildGenericOAuthConfigs, which omits it. This
+      // one used to send `prompt=login` while production sent
+      // `prompt=select_account`; the divergence let a test pass against an IdP
+      // that rejects the value production actually uses, so "Verified" meant
+      // nothing for real sign-in. Keep the two in lockstep.
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
     })
