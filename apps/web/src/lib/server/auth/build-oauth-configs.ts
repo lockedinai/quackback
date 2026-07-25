@@ -130,9 +130,14 @@ export async function buildGenericOAuthConfigs({
       // reject without it; RFC 7636 §5 makes the params backwards-compatible
       // (IdPs without PKCE support simply ignore them).
       pkce: true,
-      // Force the account picker so an admin typing a specific email isn't
-      // silently signed in as whoever the IdP already has a session for.
-      prompt: 'select_account',
+      // No `prompt`: fall back to the IdP's default, which signs an already
+      // authenticated user straight through. Upstream sends
+      // `prompt=select_account` to force the account picker, but that value is
+      // not universally supported — Clerk rejects the authorize request with
+      // `invalid_request: Used unknown value '[select_account]' for prompt
+      // parameter`, so portal sign-in fails outright. Omitting it is also the
+      // behaviour a feedback portal wants: someone already signed in to the
+      // product should not have to re-authenticate to leave feedback.
       // Better-Auth's JIT block. When false, the OAuth callback aborts in
       // handleOAuthUserInfo before any user/session is created. Existing
       // users still link via accountLinking.trustedProviders.
