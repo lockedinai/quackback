@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { z } from 'zod'
 import { withApiKeyAuth } from '@/lib/server/domains/api/auth'
+import { PERMISSIONS } from '@/lib/shared/permissions'
 import {
   successResponse,
   noContentResponse,
@@ -8,11 +9,13 @@ import {
   handleDomainError,
 } from '@/lib/server/domains/api/responses'
 import { parseTypeId } from '@/lib/server/domains/api/validation'
+import { apiDateTime } from '@/lib/server/domains/api/date-input'
 import type { PostId, PrincipalId } from '@quackback/ids'
+import { readJsonBody } from '@/lib/server/domains/api/request'
 
 const bodySchema = z.object({
   voterPrincipalId: z.string().min(1, 'Voter principal ID is required'),
-  createdAt: z.string().datetime().optional(),
+  createdAt: apiDateTime().optional(),
 })
 
 export const Route = createFileRoute('/api/v1/posts/$postId/vote/proxy')({
@@ -24,12 +27,14 @@ export const Route = createFileRoute('/api/v1/posts/$postId/vote/proxy')({
        */
       POST: async ({ request, params }) => {
         try {
-          const auth = await withApiKeyAuth(request, { role: 'team' })
+          const auth = await withApiKeyAuth(request, {
+            permission: PERMISSIONS.POST_VOTE_ON_BEHALF,
+          })
           const { principalId: addedByPrincipalId } = auth
 
           const postId = parseTypeId<PostId>(params.postId, 'post', 'post ID')
 
-          const body = await request.json().catch(() => null)
+          const body = await readJsonBody(request)
           const parsed = bodySchema.safeParse(body)
           if (!parsed.success) {
             return badRequestResponse('Invalid request body', {
@@ -55,7 +60,6 @@ export const Route = createFileRoute('/api/v1/posts/$postId/vote/proxy')({
             postId,
             voterPrincipalId,
             { type: 'proxy', externalUrl: '' },
-            null,
             addedByPrincipalId,
             createdAt
           )
@@ -84,11 +88,13 @@ export const Route = createFileRoute('/api/v1/posts/$postId/vote/proxy')({
        */
       DELETE: async ({ request, params }) => {
         try {
-          const { principalId: removedByPrincipalId } = await withApiKeyAuth(request, { role: 'team' })
+          const { principalId: removedByPrincipalId } = await withApiKeyAuth(request, {
+            permission: PERMISSIONS.POST_VOTE_ON_BEHALF,
+          })
 
           const postId = parseTypeId<PostId>(params.postId, 'post', 'post ID')
 
-          const body = await request.json().catch(() => null)
+          const body = await readJsonBody(request)
           const parsed = bodySchema.safeParse(body)
           if (!parsed.success) {
             return badRequestResponse('Invalid request body', {

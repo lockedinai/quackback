@@ -17,8 +17,12 @@ import {
   postPermissionsKeys,
 } from '@/lib/client/hooks/use-portal-posts-query'
 import { portalDetailQueries, type PublicPostDetailView } from '@/lib/client/queries/portal-detail'
+import { adminQueries } from '@/lib/client/queries/admin'
 import type { PublicPostListItem } from '@/lib/shared/types'
-import type { PostId, BoardId, StatusId } from '@quackback/ids'
+import type { PublicFeedbackFilters } from '@/lib/shared/types/filters'
+import type { JSONContent } from '@tiptap/react'
+import type { PostId, BoardId, PostStatusId } from '@quackback/ids'
+import { throwIfAttachmentRefusal } from '@/lib/shared/files/attachment-refusal'
 
 // ============================================================================
 // Types
@@ -26,7 +30,7 @@ import type { PostId, BoardId, StatusId } from '@quackback/ids'
 
 interface PublicPostListResult {
   items: PublicPostListItem[]
-  total: number
+  total?: number
   hasMore: boolean
 }
 
@@ -46,7 +50,12 @@ interface CreatePostInput {
   boardId: BoardId
   title: string
   content: string
-  contentJson: unknown
+  /** The details as a document; left out when there are none. */
+  contentJson?: JSONContent
+  /** Answers to the board's configured custom fields, keyed by field key. */
+  customFields?: Record<string, unknown>
+  /** Files to attach, by id. */
+  attachments?: Array<{ fileId: string }>
 }
 
 interface UserEditPostInput {
@@ -54,6 +63,8 @@ interface UserEditPostInput {
   title: string
   content: string
   contentJson?: { type: 'doc'; content?: unknown[] }
+  /** The post's whole set of files; left out leaves them alone. */
+  attachments?: Array<{ fileId: string }>
 }
 
 interface UseUserEditPostOptions {
@@ -189,6 +200,16 @@ export function useVoteMutation(options?: { getAuthHeaders?: () => Record<string
         }
         return next
       })
+
+      // The Voted view no longer holds what it shows. The card stays where it
+      // is, so an unvote can be taken back, and the view refreshes the next
+      // time it's shown.
+      void queryClient.invalidateQueries({
+        queryKey: publicPostsKeys.lists(),
+        predicate: (query) =>
+          (query.queryKey[2] as PublicFeedbackFilters | undefined)?.view === 'voted',
+        refetchType: 'none',
+      })
     },
   })
 }
@@ -201,15 +222,26 @@ export function useCreatePublicPost() {
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: ({ boardId, title, content, contentJson }: CreatePostInput) =>
-      createPublicPostFn({
-        data: {
-          boardId,
-          title,
-          content,
-          contentJson: contentJson as { type: 'doc'; content?: unknown[] },
-        },
-      }),
+    mutationFn: async ({
+      boardId,
+      title,
+      content,
+      contentJson,
+      customFields,
+      attachments,
+    }: CreatePostInput) =>
+      throwIfAttachmentRefusal(
+        await createPublicPostFn({
+          data: {
+            boardId,
+            title,
+            content,
+            contentJson: contentJson as { type: 'doc'; content?: unknown[] } | undefined,
+            customFields,
+            ...(attachments?.length ? { attachments } : {}),
+          },
+        })
+      ),
     onSuccess: (newPost) => {
       // Add new post to the beginning of all list queries
       queryClient.setQueriesData<InfiniteData<PublicPostListResult>>(
@@ -223,7 +255,7 @@ export function useCreatePublicPost() {
             id: newPost.id as PostId,
             title: newPost.title,
             content: newPost.content,
-            statusId: newPost.statusId as StatusId | null,
+            statusId: newPost.statusId as PostStatusId | null,
             voteCount: newPost.voteCount,
             authorName: null, // Will be filled by server on refetch
             principalId: null,
@@ -241,7 +273,7 @@ export function useCreatePublicPost() {
                 return {
                   ...page,
                   items: [newPostItem, ...page.items],
-                  total: page.total + 1,
+                  total: page.total === undefined ? undefined : page.total + 1,
                 }
               }
               return page
@@ -259,6 +291,7 @@ export function useCreatePublicPost() {
 
       // Invalidate to get fresh data with all fields populated
       queryClient.invalidateQueries({ queryKey: publicPostsKeys.lists() })
+      queryClient.invalidateQueries({ queryKey: adminQueries.boardsWithCounts().queryKey })
     },
   })
 }
@@ -274,7 +307,8 @@ export function useUserEditPost({ onSuccess, onError }: UseUserEditPostOptions =
   const queryClient = useQueryClient()
 
   return useMutation({
-    mutationFn: (input: UserEditPostInput) => userEditPostFn({ data: input }),
+    mutationFn: async (input: UserEditPostInput) =>
+      throwIfAttachmentRefusal(await userEditPostFn({ data: input })),
     onSuccess: (data, variables) => {
       // Update post in all list queries
       queryClient.setQueriesData<InfiniteData<PublicPostListResult>>(
@@ -304,6 +338,7 @@ export function useUserEditPost({ onSuccess, onError }: UseUserEditPostOptions =
             title: variables.title,
             content: variables.content,
             contentJson: variables.contentJson ?? old.contentJson,
+            attachments: data.attachments,
           }
         }
       )
@@ -340,7 +375,7 @@ export function useUserDeletePost({ onSuccess, onError }: UseUserDeletePostOptio
             pages: old.pages.map((page) => ({
               ...page,
               items: page.items.filter((post) => post.id !== postId),
-              total: page.total - 1,
+              total: page.total === undefined ? undefined : page.total - 1,
             })),
           }
         }
@@ -349,6 +384,7 @@ export function useUserDeletePost({ onSuccess, onError }: UseUserDeletePostOptio
       queryClient.removeQueries({ queryKey: portalDetailQueries.postDetail(postId).queryKey })
       // Invalidate to get fresh data
       queryClient.invalidateQueries({ queryKey: publicPostsKeys.lists() })
+      queryClient.invalidateQueries({ queryKey: adminQueries.boardsWithCounts().queryKey })
       onSuccess?.()
     },
     onError: (error: Error) => {

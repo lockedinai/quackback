@@ -1,6 +1,7 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { z } from 'zod'
 import { withApiKeyAuth } from '@/lib/server/domains/api/auth'
+import { PERMISSIONS } from '@/lib/shared/permissions'
 import { InternalError, NotFoundError, ValidationError } from '@/lib/shared/errors'
 import {
   successResponse,
@@ -13,9 +14,13 @@ import {
   parseOptionalTypeId,
   parseTypeIdArray,
 } from '@/lib/server/domains/api/validation'
+import { apiDateTime } from '@/lib/server/domains/api/date-input'
 import { contentJsonToMarkdown } from '@/lib/server/markdown-tiptap'
-import type { BoardId, PrincipalId, StatusId, TagId } from '@quackback/ids'
+import type { BoardId, PrincipalId, PostStatusId, PostTagId } from '@quackback/ids'
 import { segmentIdsForPrincipal } from '@/lib/server/domains/segments/segment-membership.service'
+import { parseCursor, parseLimit, readJsonBody } from '@/lib/server/domains/api/request'
+import { ownerAttachmentsForApi } from '@/lib/server/domains/files/files.links'
+import { writeAttachmentsSchema } from '../-write-validation'
 
 // Input validation schemas
 const createPostSchema = z.object({
@@ -24,8 +29,9 @@ const createPostSchema = z.object({
   content: z.string().max(10000).optional().default(''),
   statusId: z.string().optional(),
   tagIds: z.array(z.string()).optional(),
-  createdAt: z.string().datetime().optional(),
+  createdAt: apiDateTime().optional(),
   authorPrincipalId: z.string().optional(),
+  attachments: writeAttachmentsSchema.optional(),
 })
 
 export const Route = createFileRoute('/api/v1/posts/')({
@@ -37,15 +43,12 @@ export const Route = createFileRoute('/api/v1/posts/')({
        */
       GET: async ({ request }) => {
         try {
-          await withApiKeyAuth(request, { role: 'team' })
+          await withApiKeyAuth(request, { permission: PERMISSIONS.POST_VIEW_PRIVATE })
 
           const url = new URL(request.url)
 
-          const cursor = url.searchParams.get('cursor') ?? undefined
-          const limit = Math.min(
-            100,
-            Math.max(1, parseInt(url.searchParams.get('limit') ?? '20', 10) || 20)
-          )
+          const cursor = parseCursor(url)
+          const limit = parseLimit(url)
 
           const boardIdParam = url.searchParams.get('boardId') ?? undefined
           const statusSlug = url.searchParams.get('status') ?? undefined
@@ -65,7 +68,9 @@ export const Route = createFileRoute('/api/v1/posts/')({
           const { listInboxPosts } = await import('@/lib/server/domains/posts/post.inbox')
 
           const tagIdArray = tagIdsParam
-            ? (tagIdsParam.split(',').filter((id) => id && isValidTypeId(id, 'tag')) as TagId[])
+            ? (tagIdsParam
+                .split(',')
+                .filter((id) => id && isValidTypeId(id, 'post_tag')) as PostTagId[])
             : undefined
 
           const dateFrom = dateFromParam ? new Date(dateFromParam) : undefined
@@ -76,6 +81,7 @@ export const Route = createFileRoute('/api/v1/posts/')({
           }
 
           const result = await listInboxPosts({
+            excludeTest: true,
             boardIds: boardId ? [boardId] : undefined,
             statusSlugs: statusSlug ? [statusSlug] : undefined,
             tagIds: tagIdArray,
@@ -106,6 +112,7 @@ export const Route = createFileRoute('/api/v1/posts/')({
               canonicalPostId: post.canonicalPostId ?? null,
               mergedAt: post.mergedAt?.toISOString() ?? null,
               isCommentsLocked: post.isCommentsLocked,
+              attachments: ownerAttachmentsForApi({ postId: post.id }, post.attachments),
               createdAt: post.createdAt.toISOString(),
               updatedAt: post.updatedAt.toISOString(),
               deletedAt: post.deletedAt?.toISOString() ?? null,
@@ -128,9 +135,9 @@ export const Route = createFileRoute('/api/v1/posts/')({
        */
       POST: async ({ request }) => {
         try {
-          const auth = await withApiKeyAuth(request, { role: 'team' })
+          const auth = await withApiKeyAuth(request, { permission: PERMISSIONS.POST_CREATE })
 
-          const body = await request.json()
+          const body = await readJsonBody(request)
           const parsed = createPostSchema.safeParse(body)
 
           if (!parsed.success) {
@@ -140,12 +147,12 @@ export const Route = createFileRoute('/api/v1/posts/')({
           }
 
           const boardId = parseTypeId<BoardId>(parsed.data.boardId, 'board', 'board ID')
-          const statusId = parseOptionalTypeId<StatusId>(
+          const statusId = parseOptionalTypeId<PostStatusId>(
             parsed.data.statusId,
-            'status',
+            'post_status',
             'status ID'
           )
-          const tagIds = parseTypeIdArray<TagId>(parsed.data.tagIds, 'tag', 'tag IDs')
+          const tagIds = parseTypeIdArray<PostTagId>(parsed.data.tagIds, 'post_tag', 'tag IDs')
 
           // Admin-only override; mirrors how createdAt is gated below.
           const overridePrincipalId =
@@ -215,6 +222,7 @@ export const Route = createFileRoute('/api/v1/posts/')({
             role: auth.role,
             principalType: callerType === 'service' ? ('service' as const) : ('user' as const),
             segmentIds: callerSegmentIds,
+            permissions: auth.permissions,
           }
 
           const result = await createPost(
@@ -225,6 +233,7 @@ export const Route = createFileRoute('/api/v1/posts/')({
               statusId,
               tagIds,
               createdAt,
+              attachments: parsed.data.attachments,
             },
             {
               principalId: targetPrincipalId,
@@ -234,7 +243,13 @@ export const Route = createFileRoute('/api/v1/posts/')({
               email: principalRecord.user?.email ?? undefined,
               actor,
             },
-            { skipDispatch: auth.importMode, headers: request.headers }
+            {
+              skipDispatch: auth.importMode,
+              headers: request.headers,
+              // The key attaches, whoever the post is written for. A team key
+              // may attach any stored file, as a teammate's reply may.
+              attachmentSender: { principalId: auth.principalId, canAttachAnyFile: true },
+            }
           )
 
           return createdResponse({
@@ -245,6 +260,7 @@ export const Route = createFileRoute('/api/v1/posts/')({
             boardId: result.boardId,
             statusId: result.statusId,
             authorName: principalRecord.displayName ?? principalRecord.user?.name ?? null,
+            attachments: ownerAttachmentsForApi({ postId: result.id }, result.attachments),
             createdAt: result.createdAt.toISOString(),
             updatedAt: result.updatedAt.toISOString(),
           })

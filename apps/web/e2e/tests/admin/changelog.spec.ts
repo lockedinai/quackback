@@ -5,7 +5,7 @@ import { test, expect } from '@playwright/test'
 // ---------------------------------------------------------------------------
 
 /**
- * Open the "New Entry" dialog and return the dialog locator.
+ * Open the "New entry" dialog and return the dialog locator.
  * Returns null if the button is not present.
  */
 async function openCreateDialog(page: import('@playwright/test').Page) {
@@ -43,6 +43,11 @@ async function createEntry(
   return title
 }
 
+/** The entry title headings, without the "Most viewed" card heading above the list. */
+function entryTitles(page: import('@playwright/test').Page) {
+  return page.locator('h3').filter({ hasNotText: /^Most viewed$/ })
+}
+
 /**
  * Find the first list item card containing `title` text.
  * Uses h3 elements as they render entry titles.
@@ -67,12 +72,12 @@ test.describe('Changelog admin navigation', () => {
 
   test('page shows entry list or empty state', async ({ page }) => {
     // Either an h3 (entry title) or an empty-state message should be visible
-    const content = page.getByText('No changelog entries yet').or(page.locator('h3').first())
+    const content = page.getByText('No changelog entries yet').or(entryTitles(page).first())
 
     await expect(content.first()).toBeVisible({ timeout: 10000 })
   })
 
-  test('page has a "New Entry" button', async ({ page }) => {
+  test('page has a "New entry" button', async ({ page }) => {
     const newEntryBtn = page.getByRole('button', { name: /new entry/i })
     await expect(newEntryBtn.first()).toBeVisible({ timeout: 10000 })
   })
@@ -95,7 +100,7 @@ test.describe('Changelog create entry', () => {
     await page.waitForLoadState('networkidle')
   })
 
-  test('can open create dialog via "New Entry" button', async ({ page }) => {
+  test('can open create dialog via "New entry" button', async ({ page }) => {
     const dialog = await openCreateDialog(page)
     if (!dialog) return
 
@@ -113,7 +118,7 @@ test.describe('Changelog create entry', () => {
     await page.keyboard.press('Escape')
   })
 
-  test('create dialog has Save Draft, Schedule, and Publish Now status options in sidebar', async ({
+  test('create dialog has Save draft, Schedule, and Publish now status options in sidebar', async ({
     page,
   }) => {
     const dialog = await openCreateDialog(page)
@@ -125,7 +130,7 @@ test.describe('Changelog create entry', () => {
       await expect(statusSelect).toBeVisible()
     }
 
-    // Footer always has a submit button labeled "Save Draft" by default
+    // Footer always has a submit button labeled "Save draft" by default
     await expect(dialog.getByRole('button', { name: /save draft/i })).toBeVisible()
 
     await page.keyboard.press('Escape')
@@ -180,6 +185,10 @@ test.describe('Changelog create entry', () => {
     if (!dialog) return
 
     await dialog.getByPlaceholder("What's new?").fill(`Close Test ${Date.now()}`)
+    // An entry needs a body to save (changelog.service rejects an empty one
+    // with "Content is required"), so give it one.
+    await dialog.locator('.ProseMirror[contenteditable="true"]').click()
+    await page.keyboard.type('Close test content.')
     await dialog.getByRole('button', { name: /save draft/i }).click()
 
     await expect(dialog).toBeHidden({ timeout: 15000 })
@@ -206,7 +215,7 @@ test.describe('Changelog edit entry', () => {
 
   test('clicking an entry row opens the edit modal', async ({ page }) => {
     // Ensure there is at least one entry to click
-    const firstCard = page.locator('h3').first()
+    const firstCard = entryTitles(page).first()
     if ((await firstCard.count()) === 0) {
       test.skip()
       return
@@ -222,7 +231,7 @@ test.describe('Changelog edit entry', () => {
   })
 
   test('edit modal shows title input pre-populated', async ({ page }) => {
-    const firstCard = page.locator('h3').first()
+    const firstCard = entryTitles(page).first()
     if ((await firstCard.count()) === 0) {
       test.skip()
       return
@@ -272,7 +281,7 @@ test.describe('Changelog edit entry', () => {
   })
 
   test('edit modal can be dismissed with Escape', async ({ page }) => {
-    const firstCard = page.locator('h3').first()
+    const firstCard = entryTitles(page).first()
     if ((await firstCard.count()) === 0) {
       test.skip()
       return
@@ -287,7 +296,7 @@ test.describe('Changelog edit entry', () => {
   })
 
   test('closing edit modal removes entry param from URL', async ({ page }) => {
-    const firstCard = page.locator('h3').first()
+    const firstCard = entryTitles(page).first()
     if ((await firstCard.count()) === 0) {
       test.skip()
       return
@@ -341,7 +350,7 @@ test.describe('Changelog publish and unpublish', () => {
     }
     await publishedOption.click()
 
-    // Submit button should now say "Update & Publish"
+    // Submit button should now say "Update and publish"
     const submitBtn = dialog.getByRole('button', { name: /update & publish|publish now/i })
     await expect(submitBtn).toBeVisible({ timeout: 5000 })
     await submitBtn.click()
@@ -366,6 +375,7 @@ test.describe('Changelog publish and unpublish', () => {
       .locator('div')
       .filter({ hasText: /published/i })
       .locator('h3')
+      .filter({ hasNotText: /^Most viewed$/ })
 
     if ((await publishedRows.count()) === 0) {
       test.skip()
@@ -538,7 +548,7 @@ async function createAndPublishEntry(
   }
   await publishedOption.click()
 
-  // Submit button should now say "Publish Now"
+  // Submit button should now say "Publish now"
   const publishBtn = dialog.getByRole('button', { name: /publish now/i })
   await expect(publishBtn).toBeVisible({ timeout: 5000 })
   await publishBtn.click()
@@ -879,10 +889,12 @@ test.describe('Changelog search and filter', () => {
     await draftFilter.click()
     await page.waitForLoadState('networkidle')
 
-    // If entries are visible, none should have a "Published" badge
-    const publishedBadges = page.getByText(/^Published$/)
-    const count = await publishedBadges.count()
-    expect(count).toBe(0)
+    // If entries are visible, none should have a "Published" badge. Scope to
+    // the entry cards (the badge sits beside each title): the Status filter
+    // list on the left also has a "Published" item. Wait for the list to
+    // refetch rather than reading it once.
+    const publishedBadges = page.locator('div:has(> h3)').getByText(/^Published$/)
+    await expect(publishedBadges).toHaveCount(0, { timeout: 10000 })
   })
 
   test('status filter: clicking All resets the filter', async ({ page }) => {

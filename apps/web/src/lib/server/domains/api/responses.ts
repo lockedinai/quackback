@@ -4,8 +4,16 @@
  * Provides consistent response formatting for the public REST API.
  * All responses include security headers (X-Content-Type-Options, Cache-Control).
  */
+import { InvalidTypeIdError } from '@quackback/ids'
 import { TierLimitError } from '@/lib/server/errors/tier-limit-error'
 import { logger } from '@/lib/server/logger'
+import { getLogContext } from '@/lib/server/log-context'
+import {
+  DATABASE_UNAVAILABLE_RETRY_AFTER,
+  noteIfDatabaseUnavailable,
+} from '@/lib/server/database-unavailable'
+import { DATABASE_UNAVAILABLE_MESSAGE } from '@/lib/shared/error-reference'
+import { parseLimit } from './request'
 
 const log = logger.child({ component: 'api' })
 
@@ -49,6 +57,8 @@ export interface ApiErrorResponse {
     code: string
     message: string
     details?: Record<string, unknown>
+    /** On a 5xx: the id that finds this request in the server logs. */
+    requestId?: string
   }
 }
 
@@ -97,11 +107,15 @@ export function errorResponse(
   status: number,
   details?: Record<string, unknown>
 ): Response {
+  // A 5xx says nothing about what went wrong, so it carries the request id (also
+  // sent as the `x-request-id` header) for the caller to quote.
+  const requestId = status >= 500 ? getLogContext()?.request_id : undefined
   const body: ApiErrorResponse = {
     error: {
       code,
       message,
       ...(details && { details }),
+      ...(requestId && { requestId }),
     },
   }
 
@@ -144,11 +158,34 @@ export function internalErrorResponse(message = 'Internal server error'): Respon
   return errorResponse('INTERNAL_ERROR', message, 500)
 }
 
+/**
+ * 500 for the app's own routes (export, import, profile), whose pages read
+ * `error` as a plain string. Same request id as the public envelope carries,
+ * so a person quoting it can be matched to the log line.
+ */
+export function internalRouteErrorResponse(): Response {
+  const requestId = getLogContext()?.request_id
+  return Response.json(
+    { error: 'Internal server error', ...(requestId && { requestId }) },
+    { status: 500 }
+  )
+}
+
 export function rateLimitedResponse(retryAfter: number): Response {
   return jsonResponse(
     { error: { code: 'RATE_LIMITED', message: 'Too many requests. Please try again later.' } },
     { status: 429, headers: { 'Retry-After': String(retryAfter) } }
   )
+}
+
+/**
+ * 503 for a dependency that is briefly not there, such as the database while
+ * it restarts. `Retry-After` gives the seconds to wait.
+ */
+export function serviceUnavailableResponse(retryAfter: number): Response {
+  const response = errorResponse('SERVICE_UNAVAILABLE', DATABASE_UNAVAILABLE_MESSAGE, 503)
+  response.headers.set('Retry-After', String(retryAfter))
+  return response
 }
 
 // Map error codes to resource names for not found responses
@@ -169,7 +206,53 @@ const NOT_FOUND_RESOURCES: Record<string, string> = {
   SEGMENT_NOT_FOUND: 'Segment',
   WEBHOOK_NOT_FOUND: 'Webhook',
   PRINCIPAL_NOT_FOUND: 'User',
-  POST_NOT_IN_ROADMAP: 'Post in roadmap',
+  STATUS_COMPONENT_NOT_FOUND: 'Status component',
+  STATUS_GROUP_NOT_FOUND: 'Status component group',
+  STATUS_INCIDENT_NOT_FOUND: 'Status incident',
+  STATUS_TEMPLATE_NOT_FOUND: 'Status incident template',
+  APPROVAL_NOT_FOUND: 'Approval',
+  SETTINGS_AREA_NOT_FOUND: 'Settings area',
+  SETTINGS_RECEIPT_NOT_FOUND: 'Settings receipt',
+  TICKET_NOT_FOUND: 'Ticket',
+  CONVERSATION_NOT_FOUND: 'Conversation',
+}
+
+/** A 404 message from a domain error the map above does not name: its own
+ *  message, with "not found" added only when it does not already say so. */
+function unmappedNotFoundMessage(message: string): string {
+  return /\bnot found\b/i.test(message) ? message : `${message} not found`
+}
+
+/**
+ * Whether the database refused a value as one it cannot hold: SQLSTATE class
+ * 22 (data exception), such as a null character in text, a number outside its
+ * column's range or a date out of range. The driver's error sits under the
+ * query builder's, and sometimes under a service's own wrapper, so the cause
+ * chain is searched a few levels deep.
+ */
+export function isUnstorableValueError(error: unknown): boolean {
+  let current = error
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    const { code, severity } = current as { code?: unknown; severity?: unknown }
+    if (typeof code === 'string' && typeof severity === 'string' && /^22[0-9A-Z]{3}$/.test(code)) {
+      return true
+    }
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
+}
+
+/**
+ * Whether a value that is not an ID reached an ID column: the column refuses
+ * it before any query is sent. Searched as deep as an unstorable value is.
+ */
+export function isMalformedIdError(error: unknown): boolean {
+  let current = error
+  for (let depth = 0; depth < 5 && current && typeof current === 'object'; depth++) {
+    if (current instanceof InvalidTypeIdError) return true
+    current = (current as { cause?: unknown }).cause
+  }
+  return false
 }
 
 /**
@@ -184,6 +267,29 @@ export function handleDomainError(error: unknown): Response {
   // RateLimitError next — retryAfter isn't accessible through the generic code-string path
   if (error && typeof error === 'object' && 'retryAfter' in error) {
     return rateLimitedResponse((error as { retryAfter: number }).retryAfter)
+  }
+
+  // The database is restarting: nothing the caller sent is wrong, and the same
+  // request succeeds in a few seconds. Still logged at error.
+  if (noteIfDatabaseUnavailable(error)) {
+    log.error({ err: error }, 'database unavailable')
+    return serviceUnavailableResponse(DATABASE_UNAVAILABLE_RETRY_AFTER)
+  }
+
+  // A value the database cannot hold is the caller's to correct. Logged, since
+  // a schema that let it through is worth tightening.
+  if (isUnstorableValueError(error)) {
+    log.warn({ err: error }, 'request value refused by the database')
+    return validationErrorResponse(
+      'The request contains a value that cannot be stored, such as a null character or a number out of range'
+    )
+  }
+
+  // The same for an ID no route checked: the caller's to correct, and logged
+  // so the route can refuse it by name before it does any work.
+  if (isMalformedIdError(error)) {
+    log.warn({ err: error }, 'malformed id refused by an id column')
+    return validationErrorResponse('The request contains a value that is not a valid ID')
   }
 
   if (error && typeof error === 'object' && 'code' in error) {
@@ -202,6 +308,12 @@ export function handleDomainError(error: unknown): Response {
             : undefined
         return validationErrorResponse(domainError.message, details)
       }
+
+      // Clients branch on this one: the assignee is not a teammate.
+      case 'INVALID_ASSIGNEE':
+      // And on this one: an uploaded file is gone, so upload it again.
+      case 'FILE_EXPIRED':
+        return errorResponse(domainError.code, domainError.message, 400)
 
       case 'DUPLICATE_SLUG':
       case 'DUPLICATE_KEY':
@@ -223,8 +335,18 @@ export function handleDomainError(error: unknown): Response {
           const s = (domainError as { statusCode: number }).statusCode
           if (s === 400) return validationErrorResponse(domainError.message)
           if (s === 403) return forbiddenResponse(domainError.message)
-          if (s === 404) return notFoundResponse(domainError.message)
+          if (s === 404) {
+            return errorResponse('NOT_FOUND', unmappedNotFoundMessage(domainError.message), 404)
+          }
           if (s === 409) return conflictResponse(domainError.message)
+          // Preconditions and locks keep their own codes: a client branches on them.
+          if (s === 412 || s === 423 || s === 428) {
+            const details =
+              'cause' in domainError && domainError.cause && typeof domainError.cause === 'object'
+                ? (domainError.cause as Record<string, unknown>)
+                : undefined
+            return errorResponse(domainError.code, domainError.message, s, details)
+          }
         }
         log.error({ err: error }, 'unhandled domain error')
         return internalErrorResponse()
@@ -243,11 +365,7 @@ export function parsePaginationParams(url: URL): {
   cursor?: string
   limit: number
 } {
-  const cursor = url.searchParams.get('cursor') ?? undefined
-  const limitParam = url.searchParams.get('limit')
-  const limit = Math.min(Math.max(parseInt(limitParam || '20', 10) || 20, 1), 100)
-
-  return { cursor, limit }
+  return { cursor: url.searchParams.get('cursor') ?? undefined, limit: parseLimit(url) }
 }
 
 /**

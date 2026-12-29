@@ -5,7 +5,12 @@ import {
   handleDomainError,
   decodeCursor,
   encodeCursor,
+  parsePaginationParams,
 } from '@/lib/server/domains/api/responses'
+import { parseTypeIdArray } from '@/lib/server/domains/api/validation'
+import { parseDateParam } from '@/lib/server/domains/api/date-input'
+import { PERMISSIONS } from '@/lib/shared/permissions'
+import type { SegmentId } from '@quackback/ids'
 
 export const Route = createFileRoute('/api/v1/users/')({
   server: {
@@ -16,7 +21,7 @@ export const Route = createFileRoute('/api/v1/users/')({
        */
       GET: async ({ request }) => {
         try {
-          await withApiKeyAuth(request, { role: 'team' })
+          await withApiKeyAuth(request, { permission: PERMISSIONS.PEOPLE_VIEW })
 
           // Parse query params
           const url = new URL(request.url)
@@ -26,8 +31,8 @@ export const Route = createFileRoute('/api/v1/users/')({
           if (verified === 'true') verifiedBool = true
           else if (verified === 'false') verifiedBool = false
 
-          const dateFrom = url.searchParams.get('dateFrom')
-          const dateTo = url.searchParams.get('dateTo')
+          const dateFrom = parseDateParam(url, 'dateFrom')
+          const dateTo = parseDateParam(url, 'dateTo')
           const sort = url.searchParams.get('sort') as
             | 'newest'
             | 'oldest'
@@ -38,13 +43,14 @@ export const Route = createFileRoute('/api/v1/users/')({
             | 'name'
             | undefined
           const segmentIdsParam = url.searchParams.get('segmentIds')
-          const segmentIds = segmentIdsParam
-            ? (segmentIdsParam.split(',').filter(Boolean) as import('@quackback/ids').SegmentId[])
-            : undefined
-          const cursor = url.searchParams.get('cursor') ?? undefined
-          const limit = Math.min(parseInt(url.searchParams.get('limit') || '20', 10), 100)
+          const segmentIds = parseTypeIdArray<SegmentId>(
+            segmentIdsParam ? segmentIdsParam.split(',').filter(Boolean) : undefined,
+            'segment',
+            'segment IDs'
+          )
+          // The cursor is a row offset, so a caller may change the limit between pages.
+          const { cursor, limit } = parsePaginationParams(url)
           const offset = decodeCursor(cursor)
-          const page = Math.floor(offset / limit) + 1
 
           // Import service functions
           const { listPortalUsers } = await import('@/lib/server/domains/users/user.service')
@@ -53,11 +59,11 @@ export const Route = createFileRoute('/api/v1/users/')({
           const result = await listPortalUsers({
             search,
             verified: verifiedBool,
-            dateFrom: dateFrom ? new Date(dateFrom) : undefined,
-            dateTo: dateTo ? new Date(dateTo) : undefined,
+            dateFrom,
+            dateTo,
             sort: sort || 'newest',
             segmentIds,
-            page,
+            offset,
             limit,
           })
 
@@ -78,6 +84,7 @@ export const Route = createFileRoute('/api/v1/users/')({
               postCount: u.postCount,
               commentCount: u.commentCount,
               voteCount: u.voteCount,
+              language: u.language,
             })),
             {
               pagination: {

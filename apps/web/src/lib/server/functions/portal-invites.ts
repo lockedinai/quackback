@@ -15,6 +15,7 @@ import { getRequestHeaders } from '@tanstack/react-start/server'
 import type { InviteId, UserId } from '@quackback/ids'
 import { generateId } from '@quackback/ids'
 import { db, invitation, principal, user, eq, and, gt, or, sql } from '@/lib/server/db'
+import { PERMISSIONS } from '@/lib/shared/permissions'
 import { requireAuth } from './auth-helpers'
 import { appendInviteMagicLinkToken, removeInviteMagicLinkToken } from './invitation-magic-link'
 import { actorFromAuth, recordAuditEvent } from '@/lib/server/audit/log'
@@ -23,6 +24,13 @@ import { sendPortalInviteEmail } from '@quackback/email'
 import { getSession } from '@/lib/server/auth/session'
 import { safeEmail } from '@/lib/shared/utils/string'
 import { logger } from '@/lib/server/logger'
+import {
+  ConflictError,
+  DomainException,
+  NotFoundError,
+  UnauthorizedError,
+  ValidationError,
+} from '@/lib/shared/errors'
 
 const log = logger.child({ component: 'portal-invites' })
 
@@ -69,7 +77,7 @@ async function mintPortalInviteMagicLink(
   // Copy-link passes the invite's *remaining* lifetime so a re-minted token
   // can't outlive the invite row it belongs to.
   expiresInSeconds: number = PORTAL_INVITE_MAGIC_LINK_TTL_SECONDS
-): Promise<{ url: string; token: string }> {
+): Promise<{ url: string; token: string; sealedAddress: string }> {
   const { mintMagicLinkUrl } = await import('@/lib/server/auth/magic-link-mint')
   return mintMagicLinkUrl({
     email,
@@ -115,7 +123,10 @@ async function sendOnePortalInvite({
       existingPrincipal &&
       (existingPrincipal.role === 'admin' || existingPrincipal.role === 'member')
     ) {
-      throw new Error('This person is already a team member and has access to the portal.')
+      throw new ConflictError(
+        'ALREADY_MEMBER',
+        'This person is already a team member and has access to the portal.'
+      )
     }
   }
 
@@ -132,7 +143,10 @@ async function sendOnePortalInvite({
     ),
   })
   if (existingInvite) {
-    throw new Error('A pending portal invitation has already been sent to this email address.')
+    throw new ConflictError(
+      'INVITE_PENDING',
+      'A pending portal invitation has already been sent to this email address.'
+    )
   }
 
   const inviteId = generateId('invite')
@@ -142,11 +156,8 @@ async function sendOnePortalInvite({
   // (cancel revokes every token in the set). inviteId is fixed above, so the
   // callback path is known.
   const portalUrl = getBaseUrl()
-  const { url: inviteLink, token: magicLinkToken } = await mintPortalInviteMagicLink(
-    email,
-    inviteId,
-    portalUrl
-  )
+  const minted = await mintPortalInviteMagicLink(email, inviteId, portalUrl)
+  const { url: inviteLink, token: magicLinkToken } = minted
 
   await db.insert(invitation).values({
     id: inviteId,
@@ -162,13 +173,16 @@ async function sendOnePortalInvite({
     magicLinkTokens: [magicLinkToken],
   })
 
-  const { getEmailSafeUrl } = await import('@/lib/server/storage/s3')
-  const logoUrl = getEmailSafeUrl(auth.settings.logoKey) ?? undefined
+  // Sealed class: no account exists for the invitee.
+  const { sealedRecipient } = await import('@/lib/server/email/recipient')
+  // The invitee has no account yet and the request is the inviter's, so the
+  // invitation is in the language visitors get: never the inviter's browser.
+  const { recipientEmailLocale } = await import('@/lib/server/email/email-locale')
   await sendPortalInviteEmail({
-    to: email,
+    to: sealedRecipient(minted),
+    i18n: await recipientEmailLocale({ email }),
     workspaceName: auth.settings.name,
     inviteLink,
-    logoUrl,
     personalMessage: message,
   })
 
@@ -196,7 +210,8 @@ async function sendOnePortalInvite({
 
 type SendPortalInviteResult = {
   results: Array<
-    { email: string; ok: true; inviteId: string } | { email: string; ok: false; error: string }
+    | { email: string; ok: true; inviteId: string }
+    | { email: string; ok: false; error: string; code?: string }
   >
 }
 
@@ -211,13 +226,16 @@ type SendPortalInviteResult = {
 export const sendPortalInviteFn = createServerFn({ method: 'POST' })
   .validator(sendPortalInviteSchema)
   .handler(async ({ data }): Promise<SendPortalInviteResult> => {
-    const auth = await requireAuth({ roles: ['admin'] })
+    const auth = await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
     const headers = getRequestHeaders()
     const actor = actorFromAuth(auth)
     const message = data.message?.trim() || undefined
 
     if (data.emails.length > PORTAL_INVITE_BATCH_CAP) {
-      throw new Error(`Send at most ${PORTAL_INVITE_BATCH_CAP} invites at a time`)
+      throw new ValidationError(
+        'INVITE_BATCH_TOO_LARGE',
+        `Send at most ${PORTAL_INVITE_BATCH_CAP} invites at a time`
+      )
     }
 
     const batchId = data.emails.length > 1 ? `batch_${crypto.randomUUID()}` : undefined
@@ -237,8 +255,11 @@ export const sendPortalInviteFn = createServerFn({ method: 'POST' })
         results.push({ email, ok: true, inviteId })
       } catch (err) {
         const errorMsg = err instanceof Error ? err.message : 'Unknown error'
+        // The app's own refusal code lets the admin word it in the teammate's
+        // language; other errors (a driver's, say) keep only their sentence.
+        const code = err instanceof DomainException ? err.code : undefined
         log.warn({ email_masked: safeEmail(email), error: errorMsg }, 'bulk send failed')
-        results.push({ email, ok: false, error: errorMsg })
+        results.push({ email, ok: false, error: errorMsg, ...(code ? { code } : {}) })
       }
     }
     return { results }
@@ -257,7 +278,7 @@ export const sendPortalInviteFn = createServerFn({ method: 'POST' })
 export const cancelPortalInviteFn = createServerFn({ method: 'POST' })
   .validator(portalInviteByIdSchema)
   .handler(async ({ data }) => {
-    const auth = await requireAuth({ roles: ['admin'] })
+    const auth = await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
     const inviteId = data.inviteId as InviteId
     const headers = getRequestHeaders()
     const actor = actorFromAuth(auth)
@@ -269,10 +290,13 @@ export const cancelPortalInviteFn = createServerFn({ method: 'POST' })
     })
 
     if (!inv) {
-      throw new Error('Portal invitation not found.')
+      throw new NotFoundError('PORTAL_INVITE_NOT_FOUND', 'Portal invitation not found.')
     }
     if (inv.status !== 'pending') {
-      throw new Error(`Cannot cancel an invitation that is already ${inv.status}.`)
+      throw new ConflictError(
+        'INVITE_NOT_PENDING',
+        `Cannot cancel an invitation that is already ${inv.status}.`
+      )
     }
 
     // Include status='pending' in the WHERE clause to guard against a concurrent
@@ -330,7 +354,7 @@ export const cancelPortalInviteFn = createServerFn({ method: 'POST' })
 export const resendPortalInviteFn = createServerFn({ method: 'POST' })
   .validator(portalInviteByIdSchema)
   .handler(async ({ data }) => {
-    const auth = await requireAuth({ roles: ['admin'] })
+    const auth = await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
     const inviteId = data.inviteId as InviteId
     const headers = getRequestHeaders()
     const actor = actorFromAuth(auth)
@@ -346,11 +370,17 @@ export const resendPortalInviteFn = createServerFn({ method: 'POST' })
     })
 
     if (!inv) {
-      throw new Error('Portal invitation not found or is not pending.')
+      throw new NotFoundError(
+        'PORTAL_INVITE_NOT_FOUND',
+        'Portal invitation not found or is not pending.'
+      )
     }
 
     if (new Date(inv.expiresAt) < new Date()) {
-      throw new Error('This invitation has expired. Please cancel it and send a new one.')
+      throw new ValidationError(
+        'INVITE_EXPIRED',
+        'This invitation has expired. Please cancel it and send a new one.'
+      )
     }
 
     // Claim the slot FIRST, then mint + send. The previous ordering sent
@@ -386,15 +416,12 @@ export const resendPortalInviteFn = createServerFn({ method: 'POST' })
       // before minting a magic link or sending an email — those side
       // effects would otherwise leak a live link for a terminal row.
       log.warn({ invite_id: inviteId }, 'resend toctou, invite no longer pending')
-      throw new Error('Portal invitation is no longer pending.')
+      throw new ConflictError('INVITE_NOT_PENDING', 'Portal invitation is no longer pending.')
     }
 
     const portalUrl = getBaseUrl()
-    const { url: inviteLink, token: magicLinkToken } = await mintPortalInviteMagicLink(
-      inv.email,
-      inviteId,
-      portalUrl
-    )
+    const minted = await mintPortalInviteMagicLink(inv.email, inviteId, portalUrl)
+    const { url: inviteLink, token: magicLinkToken } = minted
 
     // Add the new token to the invite's set (resend is additive — prior links
     // keep working until accept/cancel/expiry). Recorded the moment it's minted,
@@ -402,18 +429,22 @@ export const resendPortalInviteFn = createServerFn({ method: 'POST' })
     const { revokeMagicLinkToken } = await import('@/lib/server/auth/magic-link-mint')
     if (!(await appendInviteMagicLinkToken(inviteId, magicLinkToken))) {
       await revokeMagicLinkToken(magicLinkToken) // invite no longer pending; drop it
-      throw new Error('Invitation is no longer pending — refresh and try again')
+      throw new ConflictError(
+        'INVITE_NOT_PENDING',
+        'Invitation is no longer pending — refresh and try again'
+      )
     }
 
-    const { getEmailSafeUrl } = await import('@/lib/server/storage/s3')
-    const logoUrl = getEmailSafeUrl(auth.settings.logoKey) ?? undefined
     let result: Awaited<ReturnType<typeof sendPortalInviteEmail>>
     try {
+      const { sealedRecipient } = await import('@/lib/server/email/recipient')
+      // The same language as the first invitation, never the inviter's browser.
+      const { recipientEmailLocale } = await import('@/lib/server/email/email-locale')
       result = await sendPortalInviteEmail({
-        to: inv.email,
+        to: sealedRecipient(minted),
+        i18n: await recipientEmailLocale({ email: inv.email }),
         workspaceName: auth.settings.name,
         inviteLink,
-        logoUrl,
       })
     } catch (sendError) {
       // The new link never went out — drop it from the set and revoke it.
@@ -448,7 +479,7 @@ export const resendPortalInviteFn = createServerFn({ method: 'POST' })
  * then recently-accepted/revoked — capped at 100 rows.
  */
 export const fetchPortalInvitesFn = createServerFn({ method: 'GET' }).handler(async () => {
-  await requireAuth({ roles: ['admin'] })
+  await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
 
   log.debug('fetching portal invites')
 
@@ -496,16 +527,18 @@ export const fetchPortalInvitesFn = createServerFn({ method: 'GET' }).handler(as
 export const getPortalInviteLinkFn = createServerFn({ method: 'POST' })
   .validator(portalInviteByIdSchema)
   .handler(async ({ data }) => {
-    const auth = await requireAuth({ roles: ['admin'] })
+    const auth = await requireAuth({ permission: PERMISSIONS.SETTINGS_MANAGE })
     const headers = getRequestHeaders()
     const actor = actorFromAuth(auth)
 
     const inv = await db.query.invitation.findFirst({
       where: and(eq(invitation.id, data.inviteId as InviteId), eq(invitation.kind, 'portal')),
     })
-    if (!inv) throw new Error('PORTAL_INVITE_NOT_FOUND')
-    if (inv.status !== 'pending') throw new Error(`Invite is ${inv.status}, cannot mint a link`)
-    if (inv.expiresAt && inv.expiresAt < new Date()) throw new Error('Invite has expired')
+    if (!inv) throw new NotFoundError('PORTAL_INVITE_NOT_FOUND', 'PORTAL_INVITE_NOT_FOUND')
+    if (inv.status !== 'pending')
+      throw new ConflictError('INVITE_NOT_PENDING', `Invite is ${inv.status}, cannot mint a link`)
+    if (inv.expiresAt && inv.expiresAt < new Date())
+      throw new ValidationError('INVITE_EXPIRED', 'Invite has expired')
 
     const portalUrl = getBaseUrl()
     const { revokeMagicLinkToken } = await import('@/lib/server/auth/magic-link-mint')
@@ -524,7 +557,10 @@ export const getPortalInviteLinkFn = createServerFn({ method: 'POST' })
     )
     if (!(await appendInviteMagicLinkToken(inv.id, token))) {
       await revokeMagicLinkToken(token) // invite no longer pending; drop it
-      throw new Error('Invite is no longer pending — refresh and try again')
+      throw new ConflictError(
+        'INVITE_NOT_PENDING',
+        'Invite is no longer pending — refresh and try again'
+      )
     }
 
     await recordAuditEvent({
@@ -583,7 +619,7 @@ export const acceptPortalInviteFn = createServerFn({ method: 'POST' })
     // directly instead of requireAuth() to avoid the principal existence check.
     const session = await getSession()
     if (!session?.user) {
-      throw new Error('Authentication required')
+      throw new UnauthorizedError('Authentication required')
     }
 
     const sessionEmail = session.user.email?.toLowerCase()
@@ -596,7 +632,7 @@ export const acceptPortalInviteFn = createServerFn({ method: 'POST' })
     })
 
     if (!inv) {
-      throw new Error('PORTAL_INVITE_NOT_FOUND')
+      throw new NotFoundError('PORTAL_INVITE_NOT_FOUND', 'PORTAL_INVITE_NOT_FOUND')
     }
 
     // Email mismatch — check first, before any status short-circuit, so a
@@ -673,7 +709,7 @@ export const acceptPortalInviteFn = createServerFn({ method: 'POST' })
       })
       if (!fresh) {
         // Vanishingly rare (would require a hard delete) — treat as not-found.
-        throw new Error('PORTAL_INVITE_NOT_FOUND')
+        throw new NotFoundError('PORTAL_INVITE_NOT_FOUND', 'PORTAL_INVITE_NOT_FOUND')
       }
       log.debug(
         {

@@ -25,8 +25,67 @@ export function buildWebhookCallbackUrl(integrationType: string): string {
 
 /**
  * Store webhook registration details in the integration config.
+ * `webhookSecretFromProvider` marks a secret the provider issued at registration
+ * (ClickUp, Asana); an install enabled before that was kept lacks the mark.
  */
 export async function storeWebhookConfig(
+  integrationId: IntegrationId,
+  webhookSecret: string,
+  externalWebhookId?: string,
+  webhookCallbackUrl?: string,
+  webhookSecretFromProvider = false
+): Promise<void> {
+  const integration = await db.query.integrations.findFirst({
+    where: eq(integrations.id, integrationId),
+    columns: { config: true },
+  })
+  if (!integration) return
+
+  const { webhookSecretFromProvider: _stale, ...existingConfig } = (integration.config ??
+    {}) as Record<string, unknown>
+  await db
+    .update(integrations)
+    .set({
+      config: {
+        ...existingConfig,
+        webhookSecret,
+        statusSyncEnabled: true,
+        ...(externalWebhookId ? { externalWebhookId } : {}),
+        ...(webhookCallbackUrl ? { webhookCallbackUrl } : {}),
+        ...(webhookSecretFromProvider ? { webhookSecretFromProvider } : {}),
+      },
+      updatedAt: new Date(),
+    })
+    .where(eq(integrations.id, integrationId))
+}
+
+/**
+ * Remove webhook config when status sync is disabled.
+ */
+/** Persist a delivery/registration error so IntegrationHealthPanel can show it. */
+export async function recordIntegrationLastError(
+  integrationId: IntegrationId,
+  message: string
+): Promise<void> {
+  await db
+    .update(integrations)
+    .set({ lastError: message.slice(0, 1000), lastErrorAt: new Date(), updatedAt: new Date() })
+    .where(eq(integrations.id, integrationId))
+}
+
+export async function clearIntegrationLastError(integrationId: IntegrationId): Promise<void> {
+  await db
+    .update(integrations)
+    .set({ lastError: null, lastErrorAt: null, updatedAt: new Date() })
+    .where(eq(integrations.id, integrationId))
+}
+
+/**
+ * Persist webhook ids without flipping status-sync on. Inbox enablement
+ * registers the same GitHub hook for issue comments and must not imply
+ * tracker status sync is configured.
+ */
+export async function storeWebhookIds(
   integrationId: IntegrationId,
   webhookSecret: string,
   externalWebhookId?: string
@@ -44,7 +103,6 @@ export async function storeWebhookConfig(
       config: {
         ...existingConfig,
         webhookSecret,
-        statusSyncEnabled: true,
         ...(externalWebhookId ? { externalWebhookId } : {}),
       },
       updatedAt: new Date(),
@@ -52,9 +110,6 @@ export async function storeWebhookConfig(
     .where(eq(integrations.id, integrationId))
 }
 
-/**
- * Remove webhook config when status sync is disabled.
- */
 export async function clearWebhookConfig(integrationId: IntegrationId): Promise<void> {
   const integration = await db.query.integrations.findFirst({
     where: eq(integrations.id, integrationId),
@@ -67,6 +122,10 @@ export async function clearWebhookConfig(integrationId: IntegrationId): Promise<
     webhookSecret: _,
     externalWebhookId: __,
     statusSyncEnabled: ___,
+    externalWebhookExpiresAt: ____,
+    externalWebhookRetryAt: _____,
+    webhookCallbackUrl: ______,
+    webhookSecretFromProvider: _______,
     ...rest
   } = existingConfig
   await db
