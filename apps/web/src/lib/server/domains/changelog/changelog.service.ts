@@ -1,3 +1,5 @@
+/* oxlint-disable max-lines -- notifyChangelogPublished builds the full email
+   body payload alongside the existing claim/release writes */
 /**
  * Changelog Service - Core CRUD operations
  *
@@ -22,20 +24,31 @@ import {
   isNotNull,
   lte,
   inArray,
+  type Transaction,
 } from '@/lib/server/db'
 import type { ChangelogId, PrincipalId, PostId } from '@quackback/ids'
 import { NotFoundError, ValidationError } from '@/lib/shared/errors'
-import { markdownToTiptapJson, contentJsonToMarkdown } from '@/lib/server/markdown-tiptap'
+import { markdownToTiptapJson, projectContentJsonToMarkdown } from '@/lib/server/markdown-tiptap'
 import { rehostExternalImages } from '@/lib/server/content/rehost-images'
+import { promoteInlineFiles } from '@/lib/server/domains/files/files.inline'
+import { contentJsonForClient } from '@/lib/server/content/storage-read-urls'
+import { resignStoredAssetUrl } from '@/lib/server/storage/s3'
+import { changelogBodyHtml } from './changelog-email-body'
 import {
   buildEventActor,
   dispatchChangelogPublished,
   type EventActor,
 } from '@/lib/server/events/dispatch'
 import { scheduleDispatch, cancelScheduledDispatch } from '@/lib/server/events/scheduler'
+import { setEntryCategories, getCategoriesForEntries } from './changelog-category.service'
+import { embedChangelogEntryOnPublish } from './changelog-embedding.service'
+import { queueChangelogDrafts } from './changelog-upkeep'
 import { logger } from '@/lib/server/logger'
+import { nextTextRevision } from '@/lib/server/translation/text-revision'
+import { getMainLanguage } from '@/lib/server/domains/settings/settings.service'
 
 import { isSameDay } from 'date-fns'
+import { isEmptyTiptapDoc } from '@/lib/shared/utils/is-empty-tiptap-doc'
 import type {
   CreateChangelogInput,
   UpdateChangelogInput,
@@ -64,12 +77,17 @@ export async function createChangelog(
 ): Promise<ChangelogEntryWithDetails> {
   // Validate input
   const title = input.title?.trim()
-  const content = input.content?.trim()
+  const markdown = input.content?.trim() ?? ''
+  const sourceJson = input.contentJson ?? null
+  const jsonHasContent = sourceJson != null && !isEmptyTiptapDoc(sourceJson)
 
   if (!title) {
     throw new ValidationError('VALIDATION_ERROR', 'Title is required')
   }
-  if (!content) {
+  // The admin editor stores markdown from TipTap's serializer. That string can
+  // be empty while contentJson still has a body (list-only docs, serializer
+  // skips/throws on custom nodes). Reject only when both projections are empty.
+  if (!markdown && !jsonHasContent) {
     throw new ValidationError('VALIDATION_ERROR', 'Content is required')
   }
   if (title.length > 200) {
@@ -95,35 +113,63 @@ export async function createChangelog(
       : null
 
   // Create the changelog entry
-  const parsedContentJson = input.contentJson ?? markdownToTiptapJson(content)
-  const contentJson = await rehostExternalImages(parsedContentJson, {
-    contentType: 'changelog',
-    principalId: author.principalId,
+  // Only the team writes changelog entries: any staged upload may be shown.
+  const promoted = await promoteInlineFiles(
+    jsonHasContent ? sourceJson : markdownToTiptapJson(markdown),
+    {
+      contentType: 'changelog',
+      sender: { principalId: author.principalId, canAttachAnyFile: true },
+    }
+  )
+  // The rest of the write runs inside: its failure deletes the copies made.
+  const entry = await promoted.run(async (parsedContentJson) => {
+    const contentJson = await rehostExternalImages(parsedContentJson, {
+      contentType: 'changelog',
+      principalId: author.principalId,
+    })
+
+    // The language the entry is written in, read before the transaction: a
+    // settings read inside it would take a second pooled connection.
+    const locale = await getMainLanguage()
+
+    // The entry, its links and its labels are written together: a failed link
+    // write leaves no half-made entry behind.
+    return db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(changelogEntries)
+        .values({
+          title,
+          // Store the markdown projection of the canonical contentJson so every
+          // consumer of the `content` column (webhooks, notifications) sees images.
+          content: projectContentJsonToMarkdown(contentJson, markdown),
+          contentJson,
+          principalId: author.principalId,
+          locale,
+          publishedAt,
+          ...(displayDate != null && { displayDate }),
+          ...(input.featuredImageUrl != null && { featuredImageUrl: input.featuredImageUrl }),
+          ...(input.segmentIds != null && { segmentIds: input.segmentIds }),
+          ...(input.announceOnLauncher != null && { announceOnLauncher: input.announceOnLauncher }),
+        })
+        .returning()
+
+      if (input.linkedPostIds && input.linkedPostIds.length > 0) {
+        await linkPostsToChangelog(tx, created.id, input.linkedPostIds)
+      }
+      if (input.categoryIds && input.categoryIds.length > 0) {
+        await setEntryCategories(created.id, input.categoryIds, tx)
+      }
+      return created
+    })
   })
 
-  const [entry] = await db
-    .insert(changelogEntries)
-    .values({
-      title,
-      // Store the markdown projection of the canonical contentJson so every
-      // consumer of the `content` column (webhooks, notifications) sees images.
-      content: contentJsonToMarkdown(contentJson, content),
-      contentJson,
-      principalId: author.principalId,
-      publishedAt,
-      ...(displayDate != null && { displayDate }),
-    })
-    .returning()
-
-  // Link posts if provided
-  if (input.linkedPostIds && input.linkedPostIds.length > 0) {
-    await linkPostsToChangelog(entry.id, input.linkedPostIds)
-  }
-
-  // Dispatch event or schedule delayed job based on publish state
+  // Dispatch event or schedule delayed job based on publish state. `notify`
+  // defaults true; false stamps notifiedAt without dispatching (see
+  // notifyChangelogPublished).
+  const notify = input.notify ?? true
   const actor = buildEventActor({ principalId: author.principalId })
   if (input.publishState.type === 'published') {
-    notifyChangelogPublished(entry.id, actor).catch((err) =>
+    notifyChangelogPublished(entry.id, actor, notify).catch((err) =>
       log.error({ err }, 'failed to dispatch changelog published event')
     )
   } else if (input.publishState.type === 'scheduled' && publishedAt) {
@@ -133,7 +179,7 @@ export async function createChangelog(
         jobId: `changelog-publish--${entry.id}`,
         handler: '__changelog_publish__',
         delayMs,
-        payload: { changelogId: entry.id, principalId: author.principalId },
+        payload: { changelogId: entry.id, principalId: author.principalId, notify },
         actor,
       }).catch((err) => log.error({ err }, 'failed to schedule changelog publish job'))
     }
@@ -156,7 +202,8 @@ export async function createChangelog(
  */
 export async function updateChangelog(
   id: ChangelogId,
-  input: UpdateChangelogInput
+  input: UpdateChangelogInput,
+  publisher?: { principalId: PrincipalId }
 ): Promise<ChangelogEntryWithDetails> {
   // Get existing entry (exclude soft-deleted)
   const existing = await db.query.changelogEntries.findFirst({
@@ -175,6 +222,14 @@ export async function updateChangelog(
       throw new ValidationError('VALIDATION_ERROR', 'Title must be 200 characters or less')
     }
   }
+  // Same rule as create: a body is required, and only refused when both the
+  // markdown and the document are empty.
+  const bodySent = input.contentJson !== undefined || input.content !== undefined
+  const markdown = (input.content ?? '').trim()
+  const jsonHasContent = input.contentJson != null && !isEmptyTiptapDoc(input.contentJson)
+  if (bodySent && !markdown && !jsonHasContent) {
+    throw new ValidationError('VALIDATION_ERROR', 'Content is required')
+  }
 
   // Build update data
   const updateData: Record<string, unknown> = {
@@ -182,63 +237,114 @@ export async function updateChangelog(
   }
 
   if (input.title !== undefined) updateData.title = input.title.trim()
-  if (input.contentJson !== undefined || input.content !== undefined) {
-    const parsed = input.contentJson ?? markdownToTiptapJson((input.content ?? '').trim())
-    const contentJson = await rehostExternalImages(parsed, {
+  // Only the team writes changelog entries: any staged upload may be shown.
+  const promoted = await promoteInlineFiles(
+    bodySent ? (jsonHasContent ? input.contentJson! : markdownToTiptapJson(markdown)) : null,
+    {
       contentType: 'changelog',
-      principalId: existing.principalId ?? undefined,
-    })
-    updateData.contentJson = contentJson
-    // Every content edit carries `input.content` (the API accepts only markdown;
-    // the editor emits markdown alongside contentJson), so the fallback reflects
-    // the new doc. `existing.content` is only a defensive default for a
-    // contentJson-only edit, which no caller makes.
-    updateData.content = contentJsonToMarkdown(
-      contentJson,
-      (input.content ?? existing.content).trim()
-    )
-  }
-
-  if (input.displayDate !== undefined) {
-    validateDisplayDate(existing.publishedAt, input.displayDate)
-    const publishedAtRef =
-      input.publishState !== undefined
-        ? getPublishedAtFromState(input.publishState)
-        : existing.publishedAt
-    updateData.displayDate = normalizeDisplayDate(input.displayDate, publishedAtRef)
-  }
-
-  // Handle publish state change
-  if (input.publishState !== undefined) {
-    updateData.publishedAt = getPublishedAtFromState(input.publishState)
-  }
-
-  // Update the entry
-  await db.update(changelogEntries).set(updateData).where(eq(changelogEntries.id, id))
-
-  // Update linked posts if provided
-  if (input.linkedPostIds !== undefined) {
-    // Remove all existing links
-    await db.delete(changelogEntryPosts).where(eq(changelogEntryPosts.changelogEntryId, id))
-
-    // Add new links
-    if (input.linkedPostIds.length > 0) {
-      await linkPostsToChangelog(id, input.linkedPostIds)
+      sender: { principalId: publisher?.principalId ?? null, canAttachAnyFile: true },
+      previous: existing.contentJson,
     }
-  }
+  )
+  // The rest of the write runs inside: its failure deletes the copies made.
+  await promoted.run(async (parsed) => {
+    if (bodySent) {
+      const contentJson = await rehostExternalImages(parsed!, {
+        contentType: 'changelog',
+        principalId: existing.principalId ?? undefined,
+      })
+      updateData.contentJson = contentJson
+      updateData.content = projectContentJsonToMarkdown(
+        contentJson,
+        // Blank when the edit sent no markdown: the previous version's is not this document's.
+        (input.content ?? '').trim(),
+        existing.content
+      )
+    }
+
+    // A `published` state without an explicit date on an entry that is already
+    // live keeps the entry's date; only a draft or scheduled entry is stamped now.
+    const nextPublishedAt =
+      input.publishState === undefined
+        ? existing.publishedAt
+        : input.publishState.type === 'published' &&
+            !input.publishState.publishAt &&
+            existing.publishedAt &&
+            existing.publishedAt <= new Date()
+          ? existing.publishedAt
+          : getPublishedAtFromState(input.publishState)
+
+    if (input.displayDate !== undefined) {
+      const publishedAtRef = nextPublishedAt
+      // Clearing the override (null) is always allowed, so a stale display date
+      // on a draft or scheduled entry can be removed.
+      if (input.displayDate !== null) validateDisplayDate(publishedAtRef, input.displayDate)
+      updateData.displayDate = normalizeDisplayDate(input.displayDate, publishedAtRef)
+    }
+
+    // Versions in other languages made from the old text now need an update.
+    if (updateData.title !== undefined || updateData.content !== undefined) {
+      updateData.textRevision = nextTextRevision(changelogEntries, {
+        title: updateData.title as string | undefined,
+        content: updateData.content as string | undefined,
+      })
+    }
+
+    // Handle publish state change
+    if (input.publishState !== undefined) {
+      updateData.publishedAt = nextPublishedAt
+    }
+
+    // featuredImageUrl: undefined leaves it, null clears it, a string replaces it.
+    if (input.featuredImageUrl !== undefined) {
+      updateData.featuredImageUrl = input.featuredImageUrl
+    }
+
+    // segmentIds: undefined leaves the targeting untouched; a provided list
+    // (including []) replaces it wholesale.
+    if (input.segmentIds !== undefined) {
+      updateData.segmentIds = input.segmentIds
+    }
+
+    // announceOnLauncher: undefined leaves the choice untouched.
+    if (input.announceOnLauncher !== undefined) {
+      updateData.announceOnLauncher = input.announceOnLauncher
+    }
+
+    // The entry, its links and its labels change together: replacing the links
+    // never leaves an entry with its old links deleted and the new ones unsaved.
+    await db.transaction(async (tx) => {
+      await tx.update(changelogEntries).set(updateData).where(eq(changelogEntries.id, id))
+
+      // Linked posts and labels are replaced in full when provided.
+      if (input.linkedPostIds !== undefined) {
+        await tx.delete(changelogEntryPosts).where(eq(changelogEntryPosts.changelogEntryId, id))
+        if (input.linkedPostIds.length > 0) {
+          await linkPostsToChangelog(tx, id, input.linkedPostIds)
+        }
+      }
+      if (input.categoryIds !== undefined) {
+        await setEntryCategories(id, input.categoryIds, tx)
+      }
+    })
+  })
 
   // Handle event dispatch / scheduling when publish state changes
   if (input.publishState !== undefined) {
     const jobId = `changelog-publish--${id}`
-    const actor = existing.principalId
-      ? buildEventActor({ principalId: existing.principalId })
+    // The person publishing now, when known, so they are not told about their
+    // own announcement; otherwise the entry's author.
+    const actorPrincipalId = publisher?.principalId ?? existing.principalId
+    const actor = actorPrincipalId
+      ? buildEventActor({ principalId: actorPrincipalId })
       : { type: 'service' as const, displayName: 'system' }
+    const notify = input.notify ?? true
 
     if (input.publishState.type === 'published') {
       // Cancel any pending scheduled job, then announce. The helper's atomic
       // claim makes this a no-op if the entry was already announced.
       cancelScheduledDispatch(jobId).catch(() => {})
-      notifyChangelogPublished(id, actor).catch((err) =>
+      notifyChangelogPublished(id, actor, notify).catch((err) =>
         log.error({ err }, 'failed to dispatch changelog published event')
       )
     } else if (input.publishState.type === 'scheduled') {
@@ -250,7 +356,7 @@ export async function updateChangelog(
             jobId,
             handler: '__changelog_publish__',
             delayMs,
-            payload: { changelogId: id, principalId: existing.principalId },
+            payload: { changelogId: id, principalId: actorPrincipalId, notify },
             actor,
           }).catch((err) => log.error({ err }, 'failed to schedule changelog publish job'))
         }
@@ -259,6 +365,24 @@ export async function updateChangelog(
       cancelScheduledDispatch(jobId).catch(() => {})
     }
   }
+
+  // Re-embed on a content/title edit. The publish-transition
+  // paths above already re-embed via `notifyChangelogPublished`; this covers an
+  // edit to an ALREADY-published entry whose `publishState` didn't change (that
+  // helper isn't called then). The embed service no-ops for drafts/scheduled
+  // entries, so an unpublished edit stays unembedded. Fire-and-forget.
+  const contentChanged =
+    input.contentJson !== undefined || input.content !== undefined || input.title !== undefined
+  if (contentChanged && input.publishState === undefined) {
+    void embedChangelogEntryOnPublish(id)
+  }
+  // New text, or going live (again: `notifyChangelogPublished` covers only the
+  // first time). Any other save only tries again the drafts that failed.
+  const wasLive = existing.publishedAt !== null && existing.publishedAt <= new Date()
+  const newText =
+    (updateData.title ?? existing.title) !== existing.title ||
+    (updateData.content ?? existing.content) !== existing.content
+  void queueChangelogDrafts(id, { onlyFailed: wasLive && !newText })
 
   return getChangelogById(id)
 }
@@ -361,18 +485,34 @@ export async function getChangelogById(id: ChangelogId): Promise<ChangelogEntryW
     })
   )
 
+  // Categories (labels) attached to this entry.
+  const categoriesMap = await getCategoriesForEntries([id])
+  const categories = (categoriesMap.get(id) ?? []).map((c) => ({
+    id: c.id,
+    name: c.name,
+    color: c.color,
+  }))
+
   return {
     id: entry.id,
     title: entry.title,
     content: entry.content,
-    contentJson: entry.contentJson,
+    contentJson: contentJsonForClient(entry.contentJson),
     principalId: entry.principalId,
     publishedAt: entry.publishedAt,
     displayDate: entry.displayDate,
+    featuredImageUrl: entry.featuredImageUrl
+      ? resignStoredAssetUrl(entry.featuredImageUrl)
+      : entry.featuredImageUrl,
+    segmentIds: (entry.segmentIds ?? []) as ChangelogEntryWithDetails['segmentIds'],
+    announceOnLauncher: entry.announceOnLauncher,
+    locale: entry.locale,
     createdAt: entry.createdAt,
     updatedAt: entry.updatedAt,
+    viewCount: entry.viewCount,
     author,
     linkedPosts,
+    categories,
     status: computeStatus(entry.publishedAt),
   }
 }
@@ -406,11 +546,19 @@ function liveUnnotifiedConditions(now: Date) {
  * concurrent publish paths and the reconciler never double-notify. If the
  * dispatch fails the claim is released so the reconciler retries later.
  *
- * Returns true when this call sent the announcement, false otherwise.
+ * `notify=false` (the publish-time "Send email to subscribers" checkbox,
+ * unchecked) still performs the atomic claim — so the entry is marked
+ * announced and the reconciler leaves it alone forever — but skips the
+ * actual dispatch. This preserves the idempotence invariant: an entry is
+ * claimed at most once, dispatched or not.
+ *
+ * Returns true when this call claimed the entry (dispatched or silently
+ * claimed), false when another caller had already claimed it.
  */
 export async function notifyChangelogPublished(
   id: ChangelogId,
-  actor: EventActor
+  actor: EventActor,
+  notify: boolean = true
 ): Promise<boolean> {
   const now = new Date()
   const [claimed] = await db
@@ -420,6 +568,17 @@ export async function notifyChangelogPublished(
     .returning()
 
   if (!claimed) return false
+
+  // Embed the just-published entry for Quackback AI grounding.
+  // Fire-and-forget + best-effort (the service swallows its own errors), off
+  // the exact publish moment: this helper is the single funnel every publish
+  // path (create, update-to-published, scheduled job, reconciler) reaches, so
+  // one call here covers them all. Independent of `notify` — the entry is now
+  // public knowledge whether or not subscribers were emailed.
+  void embedChangelogEntryOnPublish(id)
+  void queueChangelogDrafts(id)
+
+  if (!notify) return true
 
   try {
     const linkedPosts = await db.query.changelogEntryPosts.findMany({
@@ -434,6 +593,7 @@ export async function notifyChangelogPublished(
         id: claimed.id,
         title: claimed.title,
         contentPreview: claimed.content.slice(0, 200),
+        contentHtml: changelogBodyHtml(claimed.content, claimed.contentJson),
         publishedAt: claimed.publishedAt!,
         linkedPostCount: linkedPosts.length,
       },
@@ -486,18 +646,23 @@ export async function reconcileChangelogNotifications(): Promise<number> {
 /**
  * Link posts to a changelog entry
  */
-async function linkPostsToChangelog(changelogId: ChangelogId, postIds: PostId[]): Promise<void> {
+async function linkPostsToChangelog(
+  tx: Transaction,
+  changelogId: ChangelogId,
+  postIds: PostId[]
+): Promise<void> {
   // Validate posts exist
-  const existingPosts = await db.query.posts.findMany({
+  const existingPosts = await tx.query.posts.findMany({
     where: inArray(posts.id, postIds),
     columns: { id: true },
   })
 
   const existingPostIds = new Set(existingPosts.map((p) => p.id))
-  const validPostIds = postIds.filter((id) => existingPostIds.has(id))
+  // A post listed twice is linked once.
+  const validPostIds = [...new Set(postIds)].filter((id) => existingPostIds.has(id))
 
   if (validPostIds.length > 0) {
-    await db.insert(changelogEntryPosts).values(
+    await tx.insert(changelogEntryPosts).values(
       validPostIds.map((postId) => ({
         changelogEntryId: changelogId,
         postId,

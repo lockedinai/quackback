@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useRef, useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   ArrowUturnLeftIcon,
   ChevronDownIcon,
@@ -7,20 +8,34 @@ import {
   MapPinIcon,
 } from '@heroicons/react/24/solid'
 import { useIntl, FormattedMessage } from 'react-intl'
-import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
+import { Avatar } from '@/components/ui/avatar'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { TimeAgo } from '@/components/ui/time-ago'
 import { REACTION_EMOJIS } from '@/lib/shared/db-types'
 import { ReactionChip } from '@/components/shared/reaction-chip'
-import { addReactionFn, removeReactionFn } from '@/lib/server/functions/comments'
+import {
+  widgetAddReactionFn,
+  widgetGetCommentAttachmentLinksFn,
+  widgetRemoveReactionFn,
+} from '@/lib/server/functions/widget/comments'
 import { getWidgetAuthHeaders } from '@/lib/client/widget-auth'
-import { getInitials, cn } from '@/lib/shared/utils'
+import { throwIfPortalAccessRefusal } from '@/lib/shared/widget/portal-access-refusal'
+import { widgetQueryKeys } from '@/lib/client/hooks/use-widget-vote'
+import { useWidgetAuth } from './widget-auth-provider'
+import { cn } from '@/lib/shared/utils'
 import { CommentContent } from '@/components/public/comment-content'
 import { RichTextEditor } from '@/components/ui/rich-text-editor'
 import { COMMENT_EDITOR_FEATURES } from '@/components/public/comment-editor-features'
 import type { PublicCommentView } from '@/lib/client/queries/portal-detail'
 import type { CommentReactionCount } from '@/lib/shared'
 import type { TiptapContent } from '@/lib/shared/db-types'
+
+// The file cards load only for a comment that has files.
+const PostAttachments = lazy(() =>
+  import('@/components/shared/files/post-attachments').then((m) => ({
+    default: m.PostAttachments,
+  }))
+)
 
 const MAX_WIDGET_DEPTH = 2
 
@@ -33,6 +48,7 @@ interface WidgetCommentListProps {
     contentJson: TiptapContent | null,
     parentId: string
   ) => Promise<void>
+  onImageUpload?: (file: File) => Promise<string>
 }
 
 export function WidgetCommentList({
@@ -40,6 +56,7 @@ export function WidgetCommentList({
   pinnedCommentId,
   canComment = false,
   onSubmitComment,
+  onImageUpload,
 }: WidgetCommentListProps) {
   const sortedComments = [...comments].sort((a, b) => {
     if (pinnedCommentId) {
@@ -54,7 +71,7 @@ export function WidgetCommentList({
       <p className="text-xs text-muted-foreground/60 text-center py-4">
         <FormattedMessage
           id="widget.commentList.empty"
-          defaultMessage="No comments yet. Be the first to share your thoughts!"
+          defaultMessage="No comments yet. Be the first to share your thoughts."
         />
       </p>
     )
@@ -70,6 +87,7 @@ export function WidgetCommentList({
           depth={0}
           canComment={canComment}
           onSubmitComment={onSubmitComment}
+          onImageUpload={onImageUpload}
         />
       ))}
     </div>
@@ -86,6 +104,7 @@ interface WidgetCommentItemProps {
     contentJson: TiptapContent | null,
     parentId: string
   ) => Promise<void>
+  onImageUpload?: (file: File) => Promise<string>
 }
 
 function WidgetCommentItem({
@@ -94,8 +113,11 @@ function WidgetCommentItem({
   depth,
   canComment,
   onSubmitComment,
+  onImageUpload,
 }: WidgetCommentItemProps) {
   const intl = useIntl()
+  const { ensureSessionThen, getSessionVersion } = useWidgetAuth()
+  const queryClient = useQueryClient()
   const [isCollapsed, setIsCollapsed] = useState(false)
   const [showReplyForm, setShowReplyForm] = useState(false)
   const [replyText, setReplyText] = useState('')
@@ -129,12 +151,27 @@ function WidgetCommentItem({
     setReactionPending(true)
     try {
       const hasReacted = reactions.some((r) => r.emoji === emoji && r.hasReacted)
-      const fn = hasReacted ? removeReactionFn : addReactionFn
-      const result = await fn({
-        data: { commentId: comment.id, emoji },
-        headers: getWidgetAuthHeaders(),
+      const fn = hasReacted ? widgetRemoveReactionFn : widgetAddReactionFn
+      // Reacting may be the visitor's first write, so there may be no session
+      // yet — mint one (anonymous is fine) or the request goes out with no
+      // Bearer and requireAuth() rejects it silently (GH #464).
+      const versionBefore = getSessionVersion()
+      await ensureSessionThen(async () => {
+        const result = throwIfPortalAccessRefusal(
+          await fn({
+            data: { commentId: comment.id, emoji },
+            headers: getWidgetAuthHeaders(),
+          })
+        )
+        setReactions(result.reactions)
       })
-      setReactions(result.reactions)
+      // Minting re-keyed the post-detail query, and that refetch raced this
+      // mutation: if it read before the reaction committed, the sync effect
+      // above would overwrite the result with stale server state. Refetch so
+      // the detail cache reflects the committed reaction.
+      if (getSessionVersion() !== versionBefore) {
+        void queryClient.invalidateQueries({ queryKey: widgetQueryKeys.postDetail.all })
+      }
     } catch (error) {
       console.error('Failed to update reaction:', error)
     } finally {
@@ -174,9 +211,7 @@ function WidgetCommentItem({
       >
         <div className="py-1.5">
           <div className="flex items-center gap-1.5">
-            <Avatar className="h-5 w-5 shrink-0 opacity-40">
-              <AvatarFallback className="text-[9px]">?</AvatarFallback>
-            </Avatar>
+            <Avatar className="h-5 w-5 shrink-0 opacity-40" fallback="?" />
             <span className="text-xs text-muted-foreground/60 italic">
               {comment.isRemovedByTeam ? (
                 <FormattedMessage id="widget.commentList.removed" defaultMessage="[removed]" />
@@ -184,8 +219,8 @@ function WidgetCommentItem({
                 <FormattedMessage id="widget.commentList.deleted" defaultMessage="[deleted]" />
               )}
             </span>
-            <span className="text-muted-foreground/50 text-[10px]">&middot;</span>
-            <TimeAgo date={comment.createdAt} className="text-[10px] text-muted-foreground/60" />
+            <span className="text-muted-foreground/50 text-xs">&middot;</span>
+            <TimeAgo date={comment.createdAt} className="text-xs text-muted-foreground/60" />
           </div>
           {hasReplies && (
             <div className="flex items-center gap-1 mt-1.5 ms-7">
@@ -195,7 +230,7 @@ function WidgetCommentItem({
                 className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors"
               >
                 {isCollapsed ? (
-                  <ChevronRightIcon className="h-3.5 w-3.5" />
+                  <ChevronRightIcon className="rtl:-scale-x-100 h-3.5 w-3.5" />
                 ) : (
                   <ChevronDownIcon className="h-3.5 w-3.5" />
                 )}
@@ -221,6 +256,7 @@ function WidgetCommentItem({
                   depth={depth + 1}
                   canComment={canComment}
                   onSubmitComment={onSubmitComment}
+                  onImageUpload={onImageUpload}
                 />
               ))}
             </div>
@@ -246,39 +282,50 @@ function WidgetCommentItem({
       >
         {/* Header */}
         <div className="flex items-center gap-1.5">
-          <Avatar className="h-5 w-5 shrink-0">
-            {comment.avatarUrl && (
-              <AvatarImage src={comment.avatarUrl} alt={comment.authorName || ''} />
-            )}
-            <AvatarFallback className="text-[9px]">
-              {getInitials(comment.authorName)}
-            </AvatarFallback>
-          </Avatar>
+          <Avatar
+            className="h-5 w-5 shrink-0"
+            src={comment.avatarUrl}
+            name={comment.authorName}
+            fallbackClassName="text-xs"
+          />
           <span className="text-xs font-medium text-foreground truncate">{authorName}</span>
           {comment.isTeamMember && (
-            <span className="text-[10px] px-1 py-px rounded bg-primary/15 text-primary font-medium shrink-0">
+            <span className="text-[11px] px-1 py-px rounded bg-primary/15 text-primary-ink font-medium shrink-0">
               <FormattedMessage id="widget.commentList.teamBadge" defaultMessage="Team" />
             </span>
           )}
           {isPinned && (
-            <span className="text-[10px] px-1 py-px rounded bg-primary/15 text-primary font-medium shrink-0 inline-flex items-center gap-0.5">
+            <span className="text-[11px] px-1 py-px rounded bg-primary/15 text-primary-ink font-medium shrink-0 inline-flex items-center gap-0.5">
               <MapPinIcon className="h-2.5 w-2.5" />
               <FormattedMessage id="widget.commentList.pinnedBadge" defaultMessage="Pinned" />
             </span>
           )}
-          <span className="text-muted-foreground/50 text-[10px]">&middot;</span>
-          <TimeAgo
-            date={comment.createdAt}
-            className="text-[10px] text-muted-foreground/60 shrink-0"
-          />
+          <span className="text-muted-foreground/50 text-xs">&middot;</span>
+          <TimeAgo date={comment.createdAt} className="text-xs text-muted-foreground/60 shrink-0" />
         </div>
 
         {/* Content */}
         <CommentContent
           content={comment.content}
           contentJson={comment.contentJson ?? null}
-          className="text-xs text-foreground/90 mt-1 ms-7 leading-relaxed"
+          className="written text-xs text-foreground/90 mt-1 ms-7 leading-relaxed"
         />
+        {comment.attachments?.length ? (
+          <Suspense fallback={null}>
+            <PostAttachments
+              attachments={comment.attachments}
+              loadLinks={() =>
+                widgetGetCommentAttachmentLinksFn({
+                  data: { commentId: comment.id },
+                  headers: getWidgetAuthHeaders(),
+                })
+              }
+              drawFromLinks
+              compact
+              className="mt-1.5 ms-7"
+            />
+          </Suspense>
+        ) : null}
 
         {/* Actions row: collapse, reactions, emoji picker, reply */}
         <div className="flex items-center gap-1 mt-1.5 ms-7">
@@ -290,7 +337,7 @@ function WidgetCommentItem({
               className="h-5 w-5 flex items-center justify-center text-muted-foreground hover:text-foreground transition-colors"
             >
               {isCollapsed ? (
-                <ChevronRightIcon className="h-3.5 w-3.5" />
+                <ChevronRightIcon className="rtl:-scale-x-100 h-3.5 w-3.5" />
               ) : (
                 <ChevronDownIcon className="h-3.5 w-3.5" />
               )}
@@ -372,9 +419,12 @@ function WidgetCommentItem({
                 <RichTextEditor
                   key={replyResetKey}
                   value={replyText}
+                  className="typed-field"
                   borderless
                   minHeight="44px"
                   features={COMMENT_EDITOR_FEATURES}
+                  onImageUpload={onImageUpload}
+                  onVideoUpload={onImageUpload}
                   disabled={isSubmitting}
                   placeholder={intl.formatMessage(
                     {
@@ -383,9 +433,9 @@ function WidgetCommentItem({
                     },
                     { name: authorName }
                   )}
-                  onChange={(json, _html, markdown) => {
-                    replyJsonRef.current = json as TiptapContent
-                    setReplyText(markdown ?? '')
+                  onDocumentChange={(document) => {
+                    replyJsonRef.current = document.json() as TiptapContent
+                    setReplyText(document.markdown())
                   }}
                 />
               </div>

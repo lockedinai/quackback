@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest'
+import { runWithLogContext } from '@/lib/server/log-context'
+import { InvalidTypeIdError } from '@quackback/ids'
 import { ForbiddenError, ValidationError, ConflictError, NotFoundError } from '@/lib/shared/errors'
 
 // Type for error response body
@@ -15,7 +17,9 @@ import {
   conflictResponse,
   validationErrorResponse,
   internalErrorResponse,
+  internalRouteErrorResponse,
   handleDomainError,
+  isUnstorableValueError,
   parsePaginationParams,
   encodeCursor,
   decodeCursor,
@@ -196,7 +200,107 @@ describe('API Responses', () => {
     })
   })
 
+  describe('request id on a 5xx', () => {
+    it('carries the id of the request it was built in', async () => {
+      const response = await runWithLogContext(
+        { request_id: 'req-123', route: '/api/v1/posts' },
+        () => Promise.resolve(internalErrorResponse())
+      )
+      expect((await response.json()).error).toEqual({
+        code: 'INTERNAL_ERROR',
+        message: 'Internal server error',
+        requestId: 'req-123',
+      })
+    })
+
+    it('covers an error nobody planned for', async () => {
+      const response = await runWithLogContext(
+        { request_id: 'req-456', route: '/api/v1/posts' },
+        () => Promise.resolve(handleDomainError(new Error('connect ECONNREFUSED 10.0.4.17:5432')))
+      )
+      const body = await response.json()
+      expect(response.status).toBe(500)
+      expect(body.error.requestId).toBe('req-456')
+      expect(JSON.stringify(body)).not.toContain('ECONNREFUSED')
+    })
+
+    it("rides beside the plain string the app's own routes answer with", async () => {
+      const response = await runWithLogContext(
+        { request_id: 'req-321', route: '/api/export' },
+        () => Promise.resolve(internalRouteErrorResponse())
+      )
+      expect(response.status).toBe(500)
+      expect(await response.json()).toEqual({
+        error: 'Internal server error',
+        requestId: 'req-321',
+      })
+      expect(await internalRouteErrorResponse().json()).toEqual({
+        error: 'Internal server error',
+      })
+    })
+
+    it('is left off a 4xx, and off a 5xx built outside a request', async () => {
+      const refusal = await runWithLogContext(
+        { request_id: 'req-789', route: '/api/v1/posts' },
+        () => Promise.resolve(notFoundResponse('Post'))
+      )
+      expect((await refusal.json()).error).not.toHaveProperty('requestId')
+      expect((await internalErrorResponse().json()).error).not.toHaveProperty('requestId')
+    })
+  })
+
   describe('handleDomainError', () => {
+    describe('while the database is restarting', () => {
+      const failedQuery = (cause: unknown) =>
+        Object.assign(new Error('Failed query: select 1'), { name: 'DrizzleQueryError', cause })
+
+      it.each([
+        [
+          'a refused connection',
+          failedQuery(
+            Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), {
+              code: 'ECONNREFUSED',
+              errno: -111,
+              syscall: 'connect',
+            })
+          ),
+        ],
+        [
+          'a server that is starting up',
+          failedQuery(
+            Object.assign(new Error('the database system is starting up'), {
+              name: 'PostgresError',
+              code: '57P03',
+              severity: 'FATAL',
+            })
+          ),
+        ],
+      ])('answers 503 with Retry-After for %s', async (_label, error) => {
+        const response = runWithLogContext({ request_id: 'req-9' }, () => handleDomainError(error))
+        expect(response.status).toBe(503)
+        expect(response.headers.get('Retry-After')).toBe('5')
+        expect(response.headers.get('Cache-Control')).toBe('no-store, private')
+        const body = (await response.json()) as ErrorBody & { error: { requestId?: string } }
+        expect(body.error.code).toBe('SERVICE_UNAVAILABLE')
+        expect(body.error.message).toBe(
+          'The service is briefly unavailable. Please try again in a moment.'
+        )
+        expect(body.error.requestId).toBe('req-9')
+        expect(JSON.stringify(body)).not.toContain('Failed query')
+      })
+
+      it('still answers 500 for a statement that failed for another reason', () => {
+        const error = failedQuery(
+          Object.assign(new Error('relation "nope" does not exist'), {
+            name: 'PostgresError',
+            code: '42P01',
+            severity: 'ERROR',
+          })
+        )
+        expect(handleDomainError(error).status).toBe(500)
+      })
+    })
+
     it('should handle NOT_FOUND errors', async () => {
       const error = { code: 'NOT_FOUND', message: 'Post not found' }
       const response = handleDomainError(error)
@@ -209,6 +313,79 @@ describe('API Responses', () => {
       const response = handleDomainError(error)
 
       expect(response.status).toBe(404)
+    })
+
+    it('names a missing tag "Tag", not the internal model name', async () => {
+      const response = handleDomainError({ code: 'TAG_NOT_FOUND', message: 'x' })
+
+      expect(response.status).toBe(404)
+      expect(((await response.json()) as ErrorBody).error.message).toBe('Tag not found')
+    })
+
+    it('answers a value the database cannot hold with 400, at any depth of the cause chain', async () => {
+      // The shape the driver raises: SQLSTATE in `code`, with a severity.
+      const nullCharacter = Object.assign(new Error('invalid byte sequence for encoding "UTF8"'), {
+        code: '22021',
+        severity: 'ERROR',
+      })
+      const outOfRange = Object.assign(new Error('integer out of range'), {
+        code: '22003',
+        severity: 'ERROR',
+      })
+      const wrapped = new Error('Failed query: insert into "post_tags"', { cause: nullCharacter })
+      const twiceWrapped = Object.assign(new Error('Failed to list'), {
+        code: 'DATABASE_ERROR',
+        cause: new Error('Failed query: select', { cause: outOfRange }),
+      })
+
+      for (const error of [nullCharacter, wrapped, twiceWrapped]) {
+        const response = handleDomainError(error)
+        expect(response.status).toBe(400)
+        const body = (await response.json()) as ErrorBody
+        expect(body.error.code).toBe('VALIDATION_ERROR')
+        expect(body.error.message).toMatch(/cannot be stored/)
+        // Nothing of the query or the database's own message reaches the caller.
+        expect(JSON.stringify(body)).not.toMatch(/insert into|select|UTF8|integer/)
+      }
+    })
+
+    it('keeps other database errors and look-alike codes as a 500', async () => {
+      const uniqueViolation = Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        severity: 'ERROR',
+      })
+      const wrapped = new Error('Failed query: insert', { cause: uniqueViolation })
+      // A class 22 code with no severity is not the driver's error.
+      const lookAlike = { code: '22021', message: 'not from the database' }
+
+      expect(isUnstorableValueError(wrapped)).toBe(false)
+      expect(isUnstorableValueError(lookAlike)).toBe(false)
+      expect(handleDomainError(wrapped).status).toBe(500)
+      expect(handleDomainError(lookAlike).status).toBe(500)
+    })
+
+    it('answers a malformed id that reached an id column with 400, at any depth of the cause chain', async () => {
+      const malformed = new InvalidTypeIdError(new Error('Suffix should have 26 characters, got 0'))
+      const wrapped = Object.assign(new Error('Failed to update'), {
+        code: 'DATABASE_ERROR',
+        cause: new Error('Failed query: update', { cause: malformed }),
+      })
+
+      for (const error of [malformed, wrapped]) {
+        const response = handleDomainError(error)
+        expect(response.status).toBe(400)
+        const body = (await response.json()) as ErrorBody
+        expect(body.error.code).toBe('VALIDATION_ERROR')
+        expect(body.error.message).toMatch(/not a valid ID/)
+        expect(JSON.stringify(body)).not.toMatch(/Suffix|update/)
+      }
+    })
+
+    it('keeps an error that only resembles a malformed id as a 500', () => {
+      const lookAlike = Object.assign(new Error('Value is not a valid ID'), {
+        name: 'InvalidTypeIdError',
+      })
+      expect(handleDomainError(lookAlike).status).toBe(500)
     })
 
     it('should handle VALIDATION_ERROR', async () => {
@@ -268,10 +445,6 @@ describe('API Responses', () => {
       expect(handleDomainError({ code: 'PRINCIPAL_NOT_FOUND', message: 'x' }).status).toBe(404)
     })
 
-    it('should handle POST_NOT_IN_ROADMAP as 404', () => {
-      expect(handleDomainError({ code: 'POST_NOT_IN_ROADMAP', message: 'x' }).status).toBe(404)
-    })
-
     // Missing conflict case
     it('should handle DUPLICATE_NAME as 409', () => {
       expect(handleDomainError({ code: 'DUPLICATE_NAME', message: 'x' }).status).toBe(409)
@@ -289,13 +462,35 @@ describe('API Responses', () => {
     })
 
     it('should use statusCode fallback for ConflictError with custom code', () => {
-      const err = new ConflictError('DUPLICATE_NAME', 'Tag name already exists')
+      const err = new ConflictError('DUPLICATE_NAME', 'PostTag name already exists')
       expect(handleDomainError(err).status).toBe(409)
     })
 
     it('should use statusCode fallback for NotFoundError with unmapped code', () => {
       const err = new NotFoundError('WIDGET_NOT_FOUND', 'Widget not found')
       expect(handleDomainError(err).status).toBe(404)
+    })
+
+    it.each([
+      ['TICKET_NOT_FOUND', 'Ticket ticket_123 not found', 'Ticket not found'],
+      ['CONVERSATION_NOT_FOUND', 'Conversation not found', 'Conversation not found'],
+    ])('should name the resource once for %s', async (code, message, expected) => {
+      const response = handleDomainError(new NotFoundError(code, message))
+      expect(response.status).toBe(404)
+      const body = (await response.json()) as ErrorBody
+      expect(body.error).toEqual({ code: 'NOT_FOUND', message: expected })
+    })
+
+    it('should not say not found twice for an unmapped code whose message already says it', async () => {
+      const response = handleDomainError(new NotFoundError('WIDGET_NOT_FOUND', 'Widget not found'))
+      const body = (await response.json()) as ErrorBody
+      expect(body.error.message).toBe('Widget not found')
+    })
+
+    it('should still name a bare resource in an unmapped not-found message', async () => {
+      const response = handleDomainError(new NotFoundError('WIDGET_NOT_FOUND', 'Widget'))
+      const body = (await response.json()) as ErrorBody
+      expect(body.error.message).toBe('Widget not found')
     })
 
     // WWW-Authenticate header on 401
@@ -349,27 +544,9 @@ describe('API Responses', () => {
       expect(result.limit).toBe(100)
     })
 
-    it('should use default for limit=0', () => {
-      // limit=0 is falsy, so it falls through to the default of 20
-      const url = new URL('https://example.com/api?limit=0')
-      const result = parsePaginationParams(url)
-
-      expect(result.limit).toBe(20)
-    })
-
-    it('should enforce minimum limit of 1', () => {
-      // Negative numbers are capped to 1 by Math.max
-      const url = new URL('https://example.com/api?limit=-5')
-      const result = parsePaginationParams(url)
-
-      expect(result.limit).toBe(1)
-    })
-
-    it('should handle invalid limit gracefully', () => {
-      const url = new URL('https://example.com/api?limit=invalid')
-      const result = parsePaginationParams(url)
-
-      expect(result.limit).toBe(20)
+    it.each(['0', '-5', 'invalid'])('refuses limit=%s as a ValidationError', (limit) => {
+      const url = new URL(`https://example.com/api?limit=${limit}`)
+      expect(() => parsePaginationParams(url)).toThrow('limit must be a whole number of 1 or more')
     })
   })
 

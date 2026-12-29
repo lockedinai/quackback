@@ -10,9 +10,13 @@ service to be available to its users anyway.
 ## Deployment
 
 Railway builds this repo's `main` branch using `apps/web/Dockerfile`
-(`RAILWAY_DOCKERFILE_PATH`), alongside Postgres (`pgvector/pgvector:pg18`),
-Dragonfly for the BullMQ queue, and a Railway bucket for uploads. Merging to
-`main` deploys.
+(`RAILWAY_DOCKERFILE_PATH`), alongside Postgres (`pgvector/pgvector:pg18`) and a
+Railway bucket for uploads. Merging to `main` deploys. Redis/Dragonfly is not
+used since v0.14, and `TRUSTED_PROXY_HOPS` must be set because the app runs
+behind Railway's proxy.
+
+Migrations run on boot and cannot be reversed. Take a `pg_dump` before merging
+an upstream release; rolling back means restoring it.
 
 All secrets live in Railway environment variables — never in this repo. Note
 that self-hosted Quackback reads OAuth provider credentials (Google, Clerk,
@@ -36,31 +40,16 @@ when it is a general bug rather than a local preference.
 
 ## Deviations from upstream
 
-### Omit the OIDC `prompt` parameter
+None in code since v0.18.0. This file is the only difference.
 
-- Files: `apps/web/src/lib/server/auth/build-oauth-configs.ts`,
-  `apps/web/src/lib/server/functions/sso-test.ts`
-- PR: [#1](https://github.com/lockedinai/quackback/pull/1)
+### Clerk needs the OIDC prompt set to "Don't send a prompt"
 
-Upstream hardcodes `prompt: 'select_account'` on every OIDC provider to force
-the IdP account picker. Clerk does not support that value and rejects the
-authorize request outright:
-
-```
-invalid_request — Used unknown value '[select_account]' for prompt parameter
-```
-
-We omit `prompt` and take the IdP's default, which also matches what a feedback
-portal wants: someone already signed in to the product should not have to
-re-authenticate to leave feedback.
-
-The same commit drops `prompt: 'login'` from the SSO test handshake. Production
-sent `select_account` while the test sent `login`, so the admin UI could report
-a connection as **Verified** while real sign-in was broken. The test flow is
-documented to mirror production precisely to prevent that.
-
-This is a general bug, not a local preference — it should go upstream so we can
-drop the patch.
+We used to patch out the `prompt` parameter, because Clerk rejects
+`select_account` with `invalid_request`. Upstream now has a per-provider
+setting for it, so the patch is gone. In Admin > Settings > Security, the
+LockedIn AI provider must have its prompt set to **Don't send a prompt**
+(stored as `omit`). The upstream default is `login`, which makes people who are
+already signed in to the product sign in again.
 
 ## Debugging notes
 

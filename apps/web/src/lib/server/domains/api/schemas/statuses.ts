@@ -18,10 +18,12 @@ import {
   NotFoundErrorSchema,
   ValidationErrorSchema,
 } from './common'
+import { INT4_MAX } from '@/lib/shared/schemas/taxonomy'
+import { errorResponses } from './errors'
 
 // Status schema
 const StatusSchema = z.object({
-  id: TypeIdSchema.meta({ example: 'status_01h455vb4pex5vsknk084sn02q' }),
+  id: TypeIdSchema.meta({ example: 'post_status_01h455vb4pex5vsknk084sn02q' }),
   name: z.string().meta({ example: 'In Progress' }),
   slug: SlugSchema.meta({ example: 'in_progress' }),
   color: HexColorSchema.meta({ example: '#f97316' }),
@@ -48,6 +50,7 @@ const CreateStatusSchema = z
       .number()
       .int()
       .min(0)
+      .max(INT4_MAX)
       .optional()
       .meta({ description: 'Display order within category' }),
     showOnRoadmap: z
@@ -85,7 +88,8 @@ registerPath('/statuses', {
   get: {
     tags: ['Statuses'],
     summary: 'List statuses',
-    description: 'Returns all statuses in the workspace, ordered by category and position',
+    description:
+      'Returns all statuses in the workspace, ordered by category and position. Requires the read:feedback scope and the status.view permission.',
     responses: {
       200: {
         description: 'List of statuses',
@@ -98,6 +102,11 @@ registerPath('/statuses', {
       401: {
         description: 'Unauthorized',
         content: { 'application/json': { schema: UnauthorizedErrorSchema } },
+      },
+      403: {
+        description:
+          'The key lacks the read:feedback scope, or its creator lacks the status.view permission',
+        content: { 'application/json': { schema: ForbiddenStatusErrorSchema } },
       },
     },
   },
@@ -118,6 +127,7 @@ registerPath('/statuses', {
       },
     },
     responses: {
+      ...errorResponses(409),
       201: {
         description: 'Status created',
         content: {
@@ -141,7 +151,8 @@ registerPath('/statuses/{statusId}', {
   get: {
     tags: ['Statuses'],
     summary: 'Get a status',
-    description: 'Get a single status by ID',
+    description:
+      'Get a single status by ID. Requires the read:feedback scope and the status.view permission.',
     parameters: [
       {
         name: 'statusId',
@@ -161,6 +172,11 @@ registerPath('/statuses/{statusId}', {
       401: {
         description: 'Unauthorized',
         content: { 'application/json': { schema: UnauthorizedErrorSchema } },
+      },
+      403: {
+        description:
+          'The key lacks the read:feedback scope, or its creator lacks the status.view permission',
+        content: { 'application/json': { schema: ForbiddenStatusErrorSchema } },
       },
       404: {
         description: 'Status not found',
@@ -195,6 +211,7 @@ registerPath('/statuses/{statusId}', {
       },
     },
     responses: {
+      ...errorResponses(409),
       200: {
         description: 'Status updated',
         content: {

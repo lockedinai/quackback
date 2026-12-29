@@ -4,9 +4,11 @@
 
 import { createServerFn } from '@tanstack/react-start'
 import { z } from 'zod'
-import { requireAuth } from './auth-helpers'
-import { db, integrations, eq } from '@/lib/server/db'
-import { decryptSecrets } from '@/lib/server/integrations/encryption'
+import { integrationIdSchema, boardIdSchema } from '@quackback/ids/zod'
+import { statusRuleSchema } from '@/lib/shared/status-rules'
+import { policyActorFromAuth, requireAuth, assertPermission } from './auth-helpers'
+import { db, integrations, eq, sql } from '@/lib/server/db'
+import { getIntegrationAuth } from '@/lib/server/integrations/token-refresh'
 import {
   generateWebhookSecret,
   buildWebhookCallbackUrl,
@@ -14,9 +16,18 @@ import {
   clearWebhookConfig,
 } from '@/lib/server/integrations/webhook-registration'
 import type { IntegrationId } from '@quackback/ids'
+import { PERMISSIONS } from '@/lib/shared/permissions'
 import { logger } from '@/lib/server/logger'
+import { ConflictError, NotFoundError, ValidationError, DomainException } from '@/lib/shared/errors'
 
 const log = logger.child({ component: 'status-sync' })
+
+// NOTE: the registry (`@/lib/server/integrations`) is imported DYNAMICALLY
+// inside the handlers below — a top-level import would pull the whole
+// provider graph (and its db/kv/jobs packages) into the client bundle
+// via the createServerFn client stub, which import-protection rejects. The
+// webhook-setup split is derived from the registry directly in the coverage
+// test, so nothing outside a handler references it here.
 
 const enableStatusSyncSchema = z.object({
   integrationId: z.string(),
@@ -28,9 +39,21 @@ const disableStatusSyncSchema = z.object({
   integrationType: z.string(),
 })
 
-const updateStatusMappingsSchema = z.object({
+const updateStatusRulesSchema = z.object({
+  integrationId: integrationIdSchema,
+  rules: z.array(statusRuleSchema.extend({ id: z.uuid() })).max(500),
+})
+
+const updateTicketStatusMappingsSchema = z.object({
   integrationId: z.string(),
-  statusMappings: z.record(z.string(), z.string().nullable()),
+  ticketStatusMappings: z.record(z.string(), z.string().nullable()),
+})
+
+// Ticket mappings remain independent of post rules.
+const updatePushStatusMappingsSchema = z.object({
+  integrationId: z.string(),
+  target: z.literal('ticket'),
+  pushStatusMappings: z.record(z.string(), z.string()),
 })
 
 /**
@@ -43,108 +66,119 @@ export const enableStatusSyncFn = createServerFn({ method: 'POST' })
       { integration_id: data.integrationId, integration_type: data.integrationType },
       'enable status sync'
     )
-    try {
-      await requireAuth({ roles: ['admin'] })
+    await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
 
-      const integrationId = data.integrationId as IntegrationId
-      const integration = await db.query.integrations.findFirst({
-        where: eq(integrations.id, integrationId),
-      })
+    const integrationId = data.integrationId as IntegrationId
+    const integration = await db.query.integrations.findFirst({
+      where: eq(integrations.id, integrationId),
+    })
 
-      if (!integration) throw new Error('Integration not found')
-      if (integration.status !== 'active') throw new Error('Integration must be active')
+    if (!integration || integration.integrationType !== data.integrationType)
+      throw new NotFoundError('INTEGRATION_NOT_FOUND', 'Integration not found')
+    if (integration.status !== 'active')
+      throw new ConflictError('INTEGRATION_NOT_ACTIVE', 'Integration must be active')
 
-      const secret = generateWebhookSecret()
-      const callbackUrl = buildWebhookCallbackUrl(data.integrationType)
-      const config = (integration.config ?? {}) as Record<string, unknown>
-
-      let externalWebhookId: string | undefined
-
-      // Decrypt secrets for API calls
-      let accessToken: string | undefined
-      if (integration.secrets) {
-        const secrets = decryptSecrets<{ accessToken?: string }>(integration.secrets)
-        accessToken = secrets.accessToken
-      }
-
-      // Auto-register webhook for platforms that support it
-      if (accessToken) {
-        try {
-          switch (data.integrationType) {
-            case 'linear': {
-              const { registerLinearWebhook } =
-                await import('@/lib/server/integrations/linear/webhook-registration')
-              const teamId = config.channelId as string | undefined
-              const result = await registerLinearWebhook(accessToken, callbackUrl, secret, teamId)
-              externalWebhookId = result.webhookId
-              break
-            }
-            case 'github': {
-              const { registerGitHubWebhook } =
-                await import('@/lib/server/integrations/github/webhook-registration')
-              const ownerRepo = config.channelId as string
-              if (!ownerRepo) throw new Error('No repository configured')
-              const result = await registerGitHubWebhook(
-                accessToken,
-                ownerRepo,
-                callbackUrl,
-                secret
-              )
-              externalWebhookId = result.webhookId
-              break
-            }
-            case 'jira': {
-              const { registerJiraWebhook } =
-                await import('@/lib/server/integrations/jira/webhook-registration')
-              const cloudId = config.cloudId as string
-              if (!cloudId) throw new Error('No Jira Cloud ID configured')
-              const result = await registerJiraWebhook(accessToken, cloudId, callbackUrl, secret)
-              externalWebhookId = result.webhookId
-              break
-            }
-            case 'clickup': {
-              const { registerClickUpWebhook } =
-                await import('@/lib/server/integrations/clickup/webhook-registration')
-              const teamId = config.teamId as string
-              if (!teamId) throw new Error('No ClickUp team configured')
-              const result = await registerClickUpWebhook(accessToken, teamId, callbackUrl, secret)
-              externalWebhookId = result.webhookId
-              break
-            }
-            case 'asana': {
-              const { registerAsanaWebhook } =
-                await import('@/lib/server/integrations/asana/webhook-registration')
-              const projectGid = config.channelId as string
-              if (!projectGid) throw new Error('No Asana project configured')
-              const result = await registerAsanaWebhook(accessToken, projectGid, callbackUrl)
-              externalWebhookId = result.webhookId
-              break
-            }
-            // shortcut, azure_devops: manual webhook setup — no auto-registration
-          }
-        } catch (error) {
-          log.error(
-            { err: error, integration_type: data.integrationType },
-            'webhook registration failed'
-          )
-          throw new Error(
-            `Failed to register webhook: ${error instanceof Error ? error.message : 'Unknown error'}`,
-            { cause: error }
-          )
-        }
-      }
-
-      await storeWebhookConfig(integrationId, secret, externalWebhookId)
-
+    const { getIntegration } = await import('@/lib/server/integrations')
+    if (
+      (integration.config.labelToPost as { enabled?: boolean } | undefined)?.enabled &&
+      integration.config.webhookSecret &&
+      integration.config.externalWebhookId
+    ) {
+      await db
+        .update(integrations)
+        .set({
+          config: sql`${integrations.config} || '{"statusSyncEnabled":true}'::jsonb`,
+          updatedAt: new Date(),
+        })
+        .where(eq(integrations.id, integrationId))
       return {
         success: true,
-        callbackUrl,
-        // For manual platforms, return the URL so the UI can display it
-        isManual: !externalWebhookId && !accessToken,
+        callbackUrl: buildWebhookCallbackUrl(data.integrationType),
+        isManual: false,
       }
-    } catch (error) {
-      log.error({ err: error }, 'enable status sync failed')
-      throw error
+    }
+    const registration = getIntegration(data.integrationType)?.webhookRegistration
+    if (!registration)
+      throw new ValidationError(
+        'NOT_SUPPORTED',
+        'Status sync is not supported for this integration'
+      )
+    let secret = generateWebhookSecret()
+    const callbackUrl = buildWebhookCallbackUrl(data.integrationType)
+    const credentials = await getIntegrationAuth(integration.id)
+    const config = credentials.config
+
+    let externalWebhookId: string | undefined
+    let secretFromProvider = false
+
+    const accessToken = credentials.accessToken
+
+    // Auto-register webhook for platforms whose definition provides a
+    // registration capability; 'manual' providers skip (the UI shows the
+    // callback URL instead).
+    if (registration !== 'manual') {
+      if (!accessToken)
+        throw new ConflictError(
+          'INTEGRATION_RECONNECT_REQUIRED',
+          'Reconnect the integration before enabling status sync'
+        )
+      try {
+        const result = await registration.register({
+          accessToken,
+          config,
+          callbackUrl,
+          secret,
+        })
+        externalWebhookId = result.externalWebhookId
+        if (result.webhookSecret) {
+          secret = result.webhookSecret
+          secretFromProvider = true
+        }
+      } catch (error) {
+        log.error(
+          { err: error, integration_type: data.integrationType },
+          'webhook registration failed'
+        )
+        const { recordIntegrationLastError } =
+          await import('@/lib/server/integrations/webhook-registration')
+        const raw = error instanceof Error ? error.message : 'Unknown error'
+        await recordIntegrationLastError(integrationId, `Failed to register webhook: ${raw}`).catch(
+          () => {}
+        )
+        // A refusal written for the admin (pick a project first, the account
+        // needs admin rights) goes back as it is.
+        if (error instanceof DomainException && error.statusCode < 500) throw error
+        // Providers reject a second webhook at the same callback URL (Linear:
+        // "url not unique"; GitHub: "Hook already exists"). This means a prior
+        // status-sync webhook was left registered — surface an actionable
+        // message instead of the raw provider text.
+        const isDuplicate = /not unique|already exists|already registered|duplicate/i.test(raw)
+        if (isDuplicate) {
+          throw new ConflictError(
+            'STATUS_SYNC_WEBHOOK_EXISTS',
+            'A status-sync webhook is already registered with this provider for this workspace. ' +
+              'Turn status sync off, then on again to replace it, or remove the existing webhook in the provider first.',
+            error
+          )
+        }
+        throw new Error(`Failed to register webhook: ${raw}`, { cause: error })
+      }
+    }
+
+    // The registered callback URL is kept for providers whose signature covers it.
+    await storeWebhookConfig(
+      integrationId,
+      secret,
+      externalWebhookId,
+      registration === 'manual' ? undefined : callbackUrl,
+      secretFromProvider
+    )
+
+    return {
+      success: true,
+      callbackUrl,
+      // For manual platforms, return the URL so the UI can display it
+      isManual: registration === 'manual',
     }
   })
 
@@ -158,116 +192,164 @@ export const disableStatusSyncFn = createServerFn({ method: 'POST' })
       { integration_id: data.integrationId, integration_type: data.integrationType },
       'disable status sync'
     )
-    try {
-      await requireAuth({ roles: ['admin'] })
+    await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
 
-      const integrationId = data.integrationId as IntegrationId
-      const integration = await db.query.integrations.findFirst({
-        where: eq(integrations.id, integrationId),
-      })
+    const integrationId = data.integrationId as IntegrationId
+    const integration = await db.query.integrations.findFirst({
+      where: eq(integrations.id, integrationId),
+    })
 
-      if (!integration) throw new Error('Integration not found')
+    if (!integration || integration.integrationType !== data.integrationType)
+      throw new NotFoundError('INTEGRATION_NOT_FOUND', 'Integration not found')
 
-      const config = (integration.config ?? {}) as Record<string, unknown>
-      const externalWebhookId = config.externalWebhookId as string | undefined
-
-      // Clean up external webhook if one was registered
-      if (externalWebhookId && integration.secrets) {
-        try {
-          const secrets = decryptSecrets<{ accessToken?: string }>(integration.secrets)
-          if (secrets.accessToken) {
-            switch (data.integrationType) {
-              case 'linear': {
-                const { deleteLinearWebhook } =
-                  await import('@/lib/server/integrations/linear/webhook-registration')
-                await deleteLinearWebhook(secrets.accessToken, externalWebhookId)
-                break
-              }
-              case 'github': {
-                const { deleteGitHubWebhook } =
-                  await import('@/lib/server/integrations/github/webhook-registration')
-                const ownerRepo = config.channelId as string
-                if (ownerRepo) {
-                  await deleteGitHubWebhook(secrets.accessToken, ownerRepo, externalWebhookId)
-                }
-                break
-              }
-              case 'jira': {
-                const { deleteJiraWebhook } =
-                  await import('@/lib/server/integrations/jira/webhook-registration')
-                const cloudId = config.cloudId as string
-                if (cloudId) {
-                  await deleteJiraWebhook(secrets.accessToken, cloudId, externalWebhookId)
-                }
-                break
-              }
-              case 'clickup': {
-                const { deleteClickUpWebhook } =
-                  await import('@/lib/server/integrations/clickup/webhook-registration')
-                await deleteClickUpWebhook(secrets.accessToken, externalWebhookId)
-                break
-              }
-              case 'asana': {
-                const { deleteAsanaWebhook } =
-                  await import('@/lib/server/integrations/asana/webhook-registration')
-                await deleteAsanaWebhook(secrets.accessToken, externalWebhookId)
-                break
-              }
-            }
-          }
-        } catch (error) {
-          log.error(
-            { err: error, integration_type: data.integrationType },
-            'webhook deletion failed'
-          )
-          // Continue with cleanup even if external deletion fails
-        }
-      }
-
-      await clearWebhookConfig(integrationId)
+    const credentials = await getIntegrationAuth(integration.id)
+    const config = credentials.config
+    if ((integration.config.labelToPost as { enabled?: boolean } | undefined)?.enabled) {
+      await db
+        .update(integrations)
+        .set({
+          config: sql`${integrations.config} || '{"statusSyncEnabled":false}'::jsonb`,
+          updatedAt: new Date(),
+        })
+        .where(eq(integrations.id, integrationId))
       return { success: true }
-    } catch (error) {
-      log.error({ err: error }, 'disable status sync failed')
-      throw error
     }
+    if (data.integrationType === 'github') {
+      const { getLiveGitHubConnectionAccount } =
+        await import('@/lib/server/domains/channel-accounts/github-connection')
+      if (await getLiveGitHubConnectionAccount()) {
+        await db
+          .update(integrations)
+          .set({
+            config: { ...config, statusSyncEnabled: false },
+            updatedAt: new Date(),
+          })
+          .where(eq(integrations.id, integrationId))
+        return { success: true }
+      }
+    }
+    const externalWebhookId = config.externalWebhookId as string | undefined
+
+    // Clean up external webhook if one was registered
+    if (externalWebhookId && integration.secrets) {
+      try {
+        const secrets = credentials
+        if (secrets.accessToken) {
+          const { getIntegration } = await import('@/lib/server/integrations')
+          const registration = getIntegration(data.integrationType)?.webhookRegistration
+          if (registration && registration !== 'manual') {
+            await registration.unregister({
+              accessToken: secrets.accessToken,
+              config,
+              externalWebhookId,
+            })
+          }
+        }
+      } catch (error) {
+        log.error({ err: error, integration_type: data.integrationType }, 'webhook deletion failed')
+        // Continue with cleanup even if external deletion fails
+      }
+    }
+
+    await clearWebhookConfig(integrationId)
+    return { success: true }
   })
 
-/**
- * Update status mappings for an integration.
- */
-export const updateStatusMappingsFn = createServerFn({ method: 'POST' })
-  .validator(updateStatusMappingsSchema)
+const labelBase = z.object({
+  integrationId: integrationIdSchema,
+  integrationType: z.enum(['linear', 'jira']),
+})
+export const saveLabelToPostFn = createServerFn({ method: 'POST' })
+  .validator(
+    z.discriminatedUnion('enabled', [
+      labelBase.extend({ enabled: z.literal(false) }),
+      labelBase.extend({
+        enabled: z.literal(true),
+        label: z.string().trim().min(1).max(80),
+        boardId: boardIdSchema,
+      }),
+    ])
+  )
+  .handler(async ({ data }) => {
+    const auth = await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
+    if (data.enabled) assertPermission(auth, PERMISSIONS.POST_CREATE)
+    const { saveLabelSettings } = await import('@/lib/server/integrations/label-settings')
+    return saveLabelSettings(data, await policyActorFromAuth(auth))
+  })
+
+export const fetchStatusRuleBoardsFn = createServerFn({ method: 'GET' }).handler(async () => {
+  const auth = await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
+  const { statusRuleBoards } = await import('@/lib/server/integrations/status-rules.service')
+  return statusRuleBoards(await policyActorFromAuth(auth))
+})
+
+/** A single save replaces both post mapping directions together. */
+export const updateStatusRulesFn = createServerFn({ method: 'POST' })
+  .validator(updateStatusRulesSchema)
+  .handler(async ({ data }) => {
+    const auth = await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
+    const { saveStatusRules } = await import('@/lib/server/integrations/status-rules.service')
+    return saveStatusRules(data.integrationId, data.rules, await policyActorFromAuth(auth))
+  })
+
+/** Ticket statuses use the original mapping format. */
+export const updateTicketStatusMappingsFn = createServerFn({ method: 'POST' })
+  .validator(updateTicketStatusMappingsSchema)
   .handler(async ({ data }) => {
     log.debug(
       {
         integration_id: data.integrationId,
-        mapping_count: Object.keys(data.statusMappings).length,
+        mapping_count: Object.keys(data.ticketStatusMappings).length,
       },
-      'update status mappings'
+      'update ticket status mappings'
     )
-    try {
-      await requireAuth({ roles: ['admin'] })
+    await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
 
-      const integrationId = data.integrationId as IntegrationId
-      const integration = await db.query.integrations.findFirst({
-        where: eq(integrations.id, integrationId),
-        columns: { config: true },
+    const integrationId = data.integrationId as IntegrationId
+    const integration = await db.query.integrations.findFirst({
+      where: eq(integrations.id, integrationId),
+      columns: { config: true },
+    })
+
+    if (!integration) throw new NotFoundError('INTEGRATION_NOT_FOUND', 'Integration not found')
+
+    const existingConfig = (integration.config ?? {}) as Record<string, unknown>
+    await db
+      .update(integrations)
+      .set({
+        config: { ...existingConfig, ticketStatusMappings: data.ticketStatusMappings },
+        updatedAt: new Date(),
       })
+      .where(eq(integrations.id, integrationId))
 
-      if (!integration) throw new Error('Integration not found')
+    return { success: true }
+  })
 
-      const existingConfig = (integration.config ?? {}) as Record<string, unknown>
-      await db
-        .update(integrations)
-        .set({
-          config: { ...existingConfig, statusMappings: data.statusMappings },
-          updatedAt: new Date(),
-        })
-        .where(eq(integrations.id, integrationId))
+// Ticket review proposals still use their existing, separate map.
+export const updatePushStatusMappingsFn = createServerFn({ method: 'POST' })
+  .validator(updatePushStatusMappingsSchema)
+  .handler(async ({ data }) => {
+    log.debug(
+      { integration_id: data.integrationId, target: data.target },
+      'update push status mappings'
+    )
+    await requireAuth({ permission: PERMISSIONS.INTEGRATION_MANAGE })
 
-      return { success: true }
-    } catch (error) {
-      log.error({ err: error }, 'update status mappings failed')
-      throw error
-    }
+    const integrationId = data.integrationId as IntegrationId
+    const integration = await db.query.integrations.findFirst({
+      where: eq(integrations.id, integrationId),
+      columns: { config: true },
+    })
+    if (!integration) throw new NotFoundError('INTEGRATION_NOT_FOUND', 'Integration not found')
+
+    const existingConfig = (integration.config ?? {}) as Record<string, unknown>
+    await db
+      .update(integrations)
+      .set({
+        config: { ...existingConfig, ticketPushStatusMappings: data.pushStatusMappings },
+        updatedAt: new Date(),
+      })
+      .where(eq(integrations.id, integrationId))
+
+    return { success: true }
   })

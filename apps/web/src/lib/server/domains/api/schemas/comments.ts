@@ -17,6 +17,11 @@ import {
   NotFoundErrorSchema,
   ValidationErrorSchema,
 } from './common'
+import { AttachmentSchema, AttachmentRefsSchema } from './files'
+
+const AttachmentsSchema = z
+  .array(AttachmentSchema)
+  .meta({ description: 'Files attached to the comment, empty if none' })
 
 // Reaction count schema
 const ReactionCountSchema = z.object({
@@ -30,10 +35,15 @@ const ReactionCountSchema = z.object({
 // Comment list item schema (GET /posts/:id/comments) - threaded with replies
 const CommentListItemSchema: z.ZodType = z.lazy(() =>
   z.object({
-    id: TypeIdSchema.meta({ example: 'comment_01h455vb4pex5vsknk084sn02q' }),
+    id: TypeIdSchema.meta({ example: 'post_comment_01h455vb4pex5vsknk084sn02q' }),
     postId: TypeIdSchema,
     parentId: TypeIdSchema.nullable().meta({ description: 'Parent comment ID for replies' }),
     content: z.string().meta({ example: 'Great idea! This would be very useful.' }),
+    contentJson: z
+      .record(z.string(), z.unknown())
+      .nullable()
+      .optional()
+      .meta({ description: 'Rich text content as TipTap JSON' }),
     authorName: z.string().nullable().meta({ example: 'Jane Doe' }),
     principalId: TypeIdSchema.nullable().meta({
       description: 'Principal ID of the comment author',
@@ -45,6 +55,14 @@ const CommentListItemSchema: z.ZodType = z.lazy(() =>
       .boolean()
       .meta({ description: 'Whether the comment is only visible to team members', example: false }),
     createdAt: TimestampSchema,
+    deletedAt: NullableTimestampSchema.meta({
+      description: 'When the comment was deleted, null if it is live',
+    }),
+    isRemovedByTeam: z.boolean().meta({
+      description: 'Whether a team member, not the author, deleted the comment',
+      example: false,
+    }),
+    attachments: AttachmentsSchema,
     reactions: z.array(ReactionCountSchema).meta({ description: 'Aggregated reaction counts' }),
     replies: z.array(CommentListItemSchema).meta({ description: 'Nested reply comments' }),
   })
@@ -52,10 +70,15 @@ const CommentListItemSchema: z.ZodType = z.lazy(() =>
 
 // Comment detail schema (GET /comments/:id)
 const CommentDetailSchema = z.object({
-  id: TypeIdSchema.meta({ example: 'comment_01h455vb4pex5vsknk084sn02q' }),
+  id: TypeIdSchema.meta({ example: 'post_comment_01h455vb4pex5vsknk084sn02q' }),
   postId: TypeIdSchema,
   parentId: TypeIdSchema.nullable().meta({ description: 'Parent comment ID for replies' }),
   content: z.string().meta({ example: 'Great idea! This would be very useful.' }),
+  contentJson: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .optional()
+    .meta({ description: 'Rich text content as TipTap JSON' }),
   authorName: z.string().nullable().meta({ example: 'Jane Doe' }),
   authorEmail: z.string().nullable().meta({ example: 'user@example.com' }),
   principalId: TypeIdSchema.nullable().meta({ description: 'Principal ID of the comment author' }),
@@ -65,6 +88,7 @@ const CommentDetailSchema = z.object({
   isPrivate: z
     .boolean()
     .meta({ description: 'Whether the comment is only visible to team members', example: false }),
+  attachments: AttachmentsSchema,
   createdAt: TimestampSchema,
   deletedAt: NullableTimestampSchema.meta({
     description: 'When the comment was deleted, null if active',
@@ -73,14 +97,20 @@ const CommentDetailSchema = z.object({
 
 // Comment create/update response schema
 const CommentResponseSchema = z.object({
-  id: TypeIdSchema.meta({ example: 'comment_01h455vb4pex5vsknk084sn02q' }),
+  id: TypeIdSchema.meta({ example: 'post_comment_01h455vb4pex5vsknk084sn02q' }),
   postId: TypeIdSchema,
   parentId: TypeIdSchema.nullable(),
   content: z.string(),
+  contentJson: z
+    .record(z.string(), z.unknown())
+    .nullable()
+    .optional()
+    .meta({ description: 'Rich text content as TipTap JSON' }),
   authorName: z.string().nullable(),
   principalId: TypeIdSchema.nullable(),
   isTeamMember: z.boolean(),
   isPrivate: z.boolean(),
+  attachments: AttachmentsSchema,
   createdAt: TimestampSchema,
 })
 
@@ -95,12 +125,22 @@ const CreateCommentSchema = z
       .boolean()
       .optional()
       .meta({ description: 'Mark comment as private (team-only). Defaults to false.' }),
+    attachments: AttachmentRefsSchema.optional().meta({
+      description: 'Files to attach, uploaded with POST /files. At most 10',
+    }),
   })
   .meta({ description: 'Create comment request body' })
 
 const UpdateCommentSchema = z
   .object({
-    content: z.string().min(1).max(5000).meta({ description: 'Updated content' }),
+    content: z.string().min(1).max(5000).meta({
+      description:
+        'Updated content. Required on every update, including one that only changes the files',
+    }),
+    attachments: AttachmentRefsSchema.optional().meta({
+      description:
+        'The whole set of files the comment carries. Omit it to leave them unchanged; send [] to remove them all. A file the comment already carries stays; a new one must come from POST /files. At most 10',
+    }),
   })
   .meta({ description: 'Update comment request body' })
 

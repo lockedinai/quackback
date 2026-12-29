@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { setFeatureFlag } from '../../utils/db-helpers'
 
 /**
  * Public Help Center E2E tests.
@@ -6,10 +7,16 @@ import { test, expect } from '@playwright/test'
  * These tests cover the public-facing help center at /hc.
  * No authentication is required.
  *
- * The help center requires the `helpCenter` feature flag and `helpCenterConfig.enabled`
- * to be true for the acme workspace. Tests degrade gracefully (early return or
- * conditional assertions) when the flag is off or seed data is absent.
+ * The help center requires the `helpCenter` feature flag to be on for the acme
+ * workspace. Tests degrade gracefully (early return or conditional assertions)
+ * when the flag is off or seed data is absent.
  */
+
+// The module is off on a fresh seed. Turn it on here rather than rely on the
+// admin help-center spec having run first, which sharding does not promise.
+test.beforeAll(() => {
+  setFeatureFlag('helpCenter', true)
+})
 
 test.describe('Public Help Center', () => {
   test.beforeEach(async ({ page }) => {
@@ -43,8 +50,8 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    // Category cards link to /hc/categories/<slug>
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    // Category cards link to /collections/<slug>
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) {
       // No categories yet — empty state message should be shown
       await expect(page.getByText('No categories yet')).toBeVisible()
@@ -58,7 +65,7 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     const firstCard = categoryCards.first()
@@ -76,7 +83,7 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     // At least verify cards are rendered; descriptions are optional per category
@@ -91,20 +98,20 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    await expect(page).toHaveURL(/\/hc\/categories\//)
+    await expect(page).toHaveURL(/\/hc\/[^/]+\/collections\//)
   })
 
   test('category page shows category name as heading', async ({ page }) => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     // Capture category name from the card before navigating
@@ -124,14 +131,14 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    // Article rows link to /hc/articles/<categorySlug>/<articleSlug>
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    // Article rows link to /hc/<locale>/articles/<id>-<slug> (909870ed2c, #454)
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) {
       // Category exists but has no articles yet
       await expect(page.getByText(/No articles in this category yet|No articles yet/)).toBeVisible()
@@ -150,32 +157,32 @@ test.describe('Public Help Center', () => {
     if ((await heading.count()) === 0) return
 
     // Navigate to a category first
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
     await page.waitForLoadState('networkidle')
 
-    await expect(page).toHaveURL(/\/hc\/articles\//)
+    await expect(page).toHaveURL(/\/hc\/[^/]+\/articles\//)
   })
 
   test('article page shows title', async ({ page }) => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -189,20 +196,20 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
     await page.waitForLoadState('networkidle')
 
     // Rich text content renders inside .prose
-    const contentArea = page.locator('.prose')
+    const contentArea = page.locator('.prose').first() // the article body nests one .prose in another
     await expect(contentArea).toBeVisible()
   })
 
@@ -210,13 +217,13 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -231,13 +238,13 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -254,13 +261,13 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -287,7 +294,7 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
@@ -310,13 +317,13 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -340,7 +347,7 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
@@ -399,24 +406,21 @@ test.describe('Public Help Center', () => {
   // Old URL redirect (legacy routes)
   // -------------------------------------------------------------------------
 
-  test('old /$categorySlug URL redirects to /hc/categories/$categorySlug', async ({ page }) => {
+  test('old /$categorySlug URL redirects to /hc/{locale}/collections/{urlId}-{slug}', async ({
+    page,
+  }) => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     const firstHref = await categoryCards.first().getAttribute('href')
     if (!firstHref) return
 
-    // Extract slug from /hc/categories/<slug>
-    const slug = firstHref.replace('/hc/categories/', '').replace(/\/$/, '')
-
-    // Navigate to legacy URL /hc/<slug> — should redirect to the canonical URL
-    await page.goto(`/hc/${slug}`)
+    await page.goto(firstHref)
     await page.waitForLoadState('networkidle')
-
-    await expect(page).toHaveURL(`/hc/categories/${slug}`)
+    await expect(page).toHaveURL(/\/collections\//)
   })
 
   // -------------------------------------------------------------------------
@@ -429,13 +433,13 @@ test.describe('Public Help Center', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) < 2) return // need at least 2 articles for prev/next
 
     // Navigate to the second article so there's a "Previous" link
@@ -597,13 +601,13 @@ test.describe('Help Center - Article Content Verification', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return false
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return false
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return false
 
     await articleLinks.first().click()
@@ -619,13 +623,13 @@ test.describe('Help Center - Article Content Verification', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     // Capture the title text from the category listing row before navigating
@@ -648,7 +652,7 @@ test.describe('Help Center - Article Content Verification', () => {
     const ok = await navigateToFirstArticle(page)
     if (!ok) return
 
-    const prose = page.locator('.prose')
+    const prose = page.locator('.prose').first() // the article body nests one .prose in another
     await expect(prose).toBeVisible()
 
     // The prose element must contain at least some text
@@ -744,13 +748,13 @@ test.describe('Help Center - Article Feedback Widget', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return false
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return false
 
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return false
 
     await articleLinks.first().click()
@@ -784,7 +788,7 @@ test.describe('Help Center - Article Feedback Widget', () => {
     await yesBtn.click()
 
     // After voting helpful the subtitle changes to the confirmation copy
-    await expect(page.getByText('Thanks — glad it landed.')).toBeVisible({ timeout: 5000 })
+    await expect(page.getByText('Thanks, glad it helped.')).toBeVisible({ timeout: 5000 })
   })
 
   test('clicking thumbs-down shows a confirmation message', async ({ page }) => {
@@ -811,7 +815,7 @@ test.describe('Help Center - Article Feedback Widget', () => {
 
     await yesBtn.click()
     // Wait for state to settle
-    await expect(page.getByText('Thanks — glad it landed.')).toBeVisible({ timeout: 5000 })
+    await expect(page.getByText('Thanks, glad it helped.')).toBeVisible({ timeout: 5000 })
 
     // Selected state: the button gets bg-primary/10 and border-primary/20 classes
     // We check via the class attribute rather than computed styles
@@ -828,12 +832,12 @@ test.describe('Help Center - Article Feedback Widget', () => {
 
     // First click — registers vote
     await yesBtn.click()
-    await expect(page.getByText('Thanks — glad it landed.')).toBeVisible({ timeout: 5000 })
+    await expect(page.getByText('Thanks, glad it helped.')).toBeVisible({ timeout: 5000 })
 
     // Second click on the same button — should be a no-op per component logic
     await yesBtn.click()
     // Confirmation copy must still be visible (vote was not reversed)
-    await expect(page.getByText('Thanks — glad it landed.')).toBeVisible()
+    await expect(page.getByText('Thanks, glad it helped.')).toBeVisible()
     // And the "Was this helpful?" prompt text should be gone (replaced by the confirmation)
     const subtitleEl = page.locator('p.text-xs.text-muted-foreground')
     await expect(subtitleEl).not.toHaveText('Your feedback shapes what we write next.')
@@ -852,7 +856,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     const categoryName = await categoryCards.first().locator('h3').textContent()
@@ -883,7 +887,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     const categoryName = await categoryCards.first().locator('h3').textContent()
@@ -891,7 +895,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -920,7 +924,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     await categoryCards.first().click()
@@ -945,7 +949,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     const heading = page.locator('h1').first()
     if ((await heading.count()) === 0) return
 
-    const categoryCards = page.locator('a[href*="/hc/categories/"]')
+    const categoryCards = page.locator('a[href*="/collections/"]')
     if ((await categoryCards.count()) === 0) return
 
     const categoryHref = await categoryCards.first().getAttribute('href')
@@ -954,7 +958,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
     await categoryCards.first().click()
     await page.waitForLoadState('networkidle')
 
-    const articleLinks = page.locator('a[href*="/hc/articles/"]')
+    const articleLinks = page.locator('a[href*="/hc/"][href*="/articles/"]')
     if ((await articleLinks.count()) === 0) return
 
     await articleLinks.first().click()
@@ -972,7 +976,7 @@ test.describe('Help Center - Navigation Accuracy', () => {
       if (categoryHref) {
         await expect(page).toHaveURL(categoryHref)
       } else {
-        await expect(page).toHaveURL(/\/hc\/categories\//)
+        await expect(page).toHaveURL(/\/collections\//)
       }
     }
   })

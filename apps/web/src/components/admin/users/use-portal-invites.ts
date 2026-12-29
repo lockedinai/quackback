@@ -4,23 +4,15 @@ import {
   sendPortalInviteFn,
   cancelPortalInviteFn,
   resendPortalInviteFn,
-  fetchPortalInvitesFn,
 } from '@/lib/server/functions/portal-invites'
+import {
+  PORTAL_INVITES_QUERY_KEY,
+  portalInvitesQueryOptions,
+  type PortalInvite,
+} from '@/lib/client/queries/portal-invites'
+import type { InviteActionError, InviteFailure, InviteFormError } from './invite-words'
 
-/**
- * One invitation row as returned by `fetchPortalInvitesFn` and rendered by
- * the InviteRow component. Lives in this module so consumers don't have to
- * reach into the server-fn return type.
- */
-export interface PortalInvite {
-  id: string
-  email: string
-  status: string | null
-  createdAt: string
-  lastSentAt: string | null
-}
-
-export const PORTAL_INVITES_QUERY_KEY = ['portal', 'invites'] as const
+export { PORTAL_INVITES_QUERY_KEY, type PortalInvite }
 
 /**
  * Loose-email syntax check used for client-side validation in the send form.
@@ -82,12 +74,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
   const { enabled = true } = options
   const queryClient = useQueryClient()
 
-  const query = useQuery<PortalInvite[]>({
-    queryKey: PORTAL_INVITES_QUERY_KEY,
-    queryFn: () => fetchPortalInvitesFn(),
-    staleTime: 30 * 1000,
-    enabled,
-  })
+  const query = useQuery({ ...portalInvitesQueryOptions(), enabled })
 
   const invites = query.data ?? []
   const pendingCount = invites.filter((i) => i.status === 'pending').length
@@ -101,13 +88,14 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [emailsInput, setEmailsInput] = useState('')
   const [messageInput, setMessageInput] = useState('')
-  const [emailError, setEmailError] = useState<string | null>(null)
+  const [emailError, setEmailError] = useState<InviteFormError | null>(null)
   const [batchResults, setBatchResults] = useState<null | {
     sent: number
-    failed: Array<{ email: string; error: string }>
+    failed: InviteFailure[]
   }>(null)
   const [sendBusy, setSendBusy] = useState(false)
-  const [lastSentSummary, setLastSentSummary] = useState<string | null>(null)
+  // The number of invites the last full send delivered, for its brief notice.
+  const [lastSentSummary, setLastSentSummary] = useState<number | null>(null)
 
   // Tracks any pending fade-out timers (lastSentSummary, resendConfirm)
   // so we can cancel them on unmount — otherwise the timeout fires
@@ -154,16 +142,16 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
 
     const raw = parseEmailList(emailsInput)
     if (raw.length === 0) {
-      setEmailError('Enter at least one email address.')
+      setEmailError({ kind: 'empty' })
       return
     }
     if (raw.length > 50) {
-      setEmailError('You can send at most 50 invites at a time. Trim the list and try again.')
+      setEmailError({ kind: 'tooMany' })
       return
     }
     const { valid, invalid } = partitionValidEmails(raw)
     if (invalid.length > 0) {
-      setEmailError(`Invalid email${invalid.length > 1 ? 's' : ''}: ${invalid.join(', ')}`)
+      setEmailError({ kind: 'invalid', emails: invalid })
       return
     }
 
@@ -172,9 +160,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
       const message = messageInput.trim() || undefined
       const result = await sendPortalInviteFn({ data: { emails: valid, message } })
       const sent = result.results.filter((r) => r.ok).length
-      const failed = result.results.filter(
-        (r): r is { email: string; ok: false; error: string } => !r.ok
-      )
+      const failed = result.results.filter((r): r is InviteFailure & { ok: false } => !r.ok)
       if (sent > 0) {
         void refetch()
       }
@@ -182,7 +168,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
       // open with only the failed addresses in the textarea so retry sends
       // only those.
       if (failed.length === 0) {
-        setLastSentSummary(`Sent ${sent} invite${sent === 1 ? '' : 's'}.`)
+        setLastSentSummary(sent)
         trackedSetTimeout(() => setLastSentSummary(null), 4000)
         handleDialogChange(false)
       } else {
@@ -190,7 +176,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
         setEmailsInput(failed.map((f) => f.email).join(', '))
       }
     } catch (err) {
-      setEmailError(err instanceof Error ? err.message : 'Failed to send invites.')
+      setEmailError({ kind: 'failed', error: err })
     } finally {
       setSendBusy(false)
     }
@@ -199,7 +185,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
   // ---------- Row actions ----------
   const [resendingId, setResendingId] = useState<string | null>(null)
   const [revokingId, setRevokingId] = useState<string | null>(null)
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<InviteActionError | null>(null)
   const [resendConfirm, setResendConfirm] = useState<string | null>(null)
 
   const handleResend = async (id: string) => {
@@ -212,7 +198,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
       void refetch()
       trackedSetTimeout(() => setResendConfirm((prev) => (prev === id ? null : prev)), 3000)
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to resend invite.')
+      setActionError({ kind: 'resend', error: err })
     } finally {
       setResendingId(null)
     }
@@ -225,7 +211,7 @@ export function usePortalInvites(options: UsePortalInvitesOptions = {}) {
       await cancelPortalInviteFn({ data: { inviteId: id } })
       void refetch()
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Failed to revoke invite.')
+      setActionError({ kind: 'revoke', error: err })
     } finally {
       setRevokingId(null)
     }
